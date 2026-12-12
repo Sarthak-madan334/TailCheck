@@ -1,5 +1,6 @@
 //! Outcome-aware finite PMF composition. Composition requires an explicit independence assertion.
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use tailcheck_contracts::{ContractSet, EndpointSlo};
 use tailcheck_ir::{
@@ -21,7 +22,7 @@ pub struct Mass {
     pub outcome: Outcome,
     pub probability: f64,
 }
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Pmf {
     pub masses: Vec<Mass>,
     probability_bounds: Vec<ProbabilityBounds>,
@@ -59,13 +60,40 @@ impl Default for Limits {
         }
     }
 }
+thread_local! {
+    static ENDPOINT_WORK: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+}
+struct WorkScope(Option<(usize, usize)>);
+impl Drop for WorkScope {
+    fn drop(&mut self) {
+        ENDPOINT_WORK.with(|counter| counter.set(self.0));
+    }
+}
+fn charge_work(units: usize) -> Result<(), AnalysisError> {
+    ENDPOINT_WORK.with(|counter| {
+        if let Some((spent, limit)) = counter.get() {
+            let next = spent.checked_add(units).ok_or(AnalysisError::WorkLimit)?;
+            if next > limit {
+                return Err(AnalysisError::WorkLimit);
+            }
+            counter.set(Some((next, limit)));
+        }
+        Ok(())
+    })
+}
 // TOML decimals arrive as f64. Each interior value encloses its source rounding
 // in the adjacent floats; zero and one remain exact probabilities.
 fn input_bounds(value: f64) -> ProbabilityBounds {
     if value == 0.0 || value == 1.0 {
-        ProbabilityBounds { lower: value, upper: value }
+        ProbabilityBounds {
+            lower: value,
+            upper: value,
+        }
     } else {
-        ProbabilityBounds { lower: next_down(value), upper: next_up(value) }
+        ProbabilityBounds {
+            lower: next_down(value),
+            upper: next_up(value),
+        }
     }
 }
 fn add_bounds(a: ProbabilityBounds, b: ProbabilityBounds) -> ProbabilityBounds {
@@ -80,9 +108,9 @@ fn mul_bounds(a: ProbabilityBounds, b: ProbabilityBounds) -> ProbabilityBounds {
         upper: next_up(a.upper * b.upper).min(1.0),
     }
 }
-fn add_mass_bounds(
-    map: &mut BTreeMap<(u64, Outcome), ProbabilityBounds>,
-    key: (u64, Outcome),
+fn add_mass_bounds<K: Ord>(
+    map: &mut BTreeMap<K, ProbabilityBounds>,
+    key: K,
     value: ProbabilityBounds,
 ) {
     let entry = map.entry(key).or_insert(ProbabilityBounds {
@@ -174,12 +202,22 @@ impl Pmf {
         if dependence != Some(Dependence::Independent) {
             return Err(AnalysisError::MissingIndependenceAssertion);
         }
-        let needed = self.masses.len().checked_mul(other.masses.len()).ok_or(
-            AnalysisError::SupportLimit {
+        let expanded = if mode == Completion::Sequential {
+            self.masses
+                .iter()
+                .filter(|m| m.outcome == Outcome::Success)
+                .count()
+        } else {
+            self.masses.len()
+        };
+        let stopped = self.masses.len() - expanded;
+        let needed = expanded
+            .checked_mul(other.masses.len())
+            .and_then(|n| n.checked_add(stopped))
+            .ok_or(AnalysisError::SupportLimit {
                 needed: usize::MAX,
                 limit: limits.max_support,
-            },
-        )?;
+            })?;
         if needed > limits.max_work {
             return Err(AnalysisError::WorkLimit);
         }
@@ -195,15 +233,20 @@ impl Pmf {
                 limit: limits.max_intermediate,
             });
         }
+        charge_work(needed)?;
         let mut merged = BTreeMap::<(u64, Outcome), ProbabilityBounds>::new();
         for (i, a) in self.masses.iter().enumerate() {
+            if mode == Completion::Sequential && a.outcome != Outcome::Success {
+                add_mass_bounds(
+                    &mut merged,
+                    (a.duration_ms, a.outcome),
+                    self.probability_bounds[i],
+                );
+                continue;
+            }
             for (j, b) in other.masses.iter().enumerate() {
                 let probability =
                     mul_bounds(self.probability_bounds[i], other.probability_bounds[j]);
-                if mode == Completion::Sequential && a.outcome != Outcome::Success {
-                    add_mass_bounds(&mut merged, (a.duration_ms, a.outcome), probability);
-                    continue;
-                }
                 let duration_ms = match mode {
                     Completion::Sequential => a
                         .duration_ms
@@ -253,6 +296,8 @@ pub fn evaluate_endpoint(
     if dependence != Some(Dependence::Independent) {
         return Err(AnalysisError::MissingIndependenceAssertion);
     }
+    let _scope =
+        ENDPOINT_WORK.with(|counter| WorkScope(counter.replace(Some((0, limits.max_work)))));
     let root = graph
         .roots
         .get(endpoint_id)
@@ -295,6 +340,16 @@ fn evaluate_node(
                 .dependencies
                 .get(contract)
                 .ok_or_else(|| AnalysisError::MissingReference(contract.to_string()))?;
+            if d.outcomes.len() > limits.max_support || d.outcomes.len() > limits.max_intermediate {
+                return Err(AnalysisError::SupportLimit {
+                    needed: d.outcomes.len(),
+                    limit: limits.max_support.min(limits.max_intermediate),
+                });
+            }
+            if d.outcomes.len() > limits.max_work {
+                return Err(AnalysisError::WorkLimit);
+            }
+            charge_work(d.outcomes.len())?;
             Pmf::new(
                 d.outcomes
                     .iter()
@@ -455,11 +510,7 @@ fn evaluate_node(
                 ));
             }
             let mut merged = BTreeMap::new();
-            for (m, bounds) in inner
-                .masses
-                .into_iter()
-                .zip(inner.probability_bounds)
-            {
+            for (m, bounds) in inner.masses.into_iter().zip(inner.probability_bounds) {
                 let key = if m.duration_ms > *deadline_ms {
                     (*deadline_ms, Outcome::Timeout)
                 } else {
@@ -537,6 +588,11 @@ fn retry_pmf(
             "retry attempt count must be positive".into(),
         ));
     }
+    if retryable.is_empty() || retryable.iter().any(|o| *o != Outcome::RetryableError) {
+        return Err(AnalysisError::Unsupported(
+            "only retryable_error may trigger a retry".into(),
+        ));
+    }
     if max_attempts as usize > limits.max_work {
         return Err(AnalysisError::WorkLimit);
     }
@@ -559,31 +615,24 @@ fn retry_pmf(
         initial: true,
     }];
     for attempt in 0..max_attempts {
-        let mut next = Vec::new();
+        let mut next = BTreeMap::<(u64, Outcome, bool, bool), ProbabilityBounds>::new();
         for state in states {
             if !state.active {
-                next.push(state);
+                let key = (state.duration, state.outcome, false, state.initial);
+                let limit = limits.max_support.min(limits.max_intermediate);
+                if !next.contains_key(&key) && next.len() >= limit {
+                    return Err(AnalysisError::SupportLimit {
+                        needed: next.len() + 1,
+                        limit,
+                    });
+                }
+                add_mass_bounds(&mut next, key, state.p);
                 continue;
             }
-            let needed = next
-                .len()
-                .checked_add(body.masses.len())
-                .ok_or(AnalysisError::WorkLimit)?;
-            if needed > limits.max_support {
-                return Err(AnalysisError::SupportLimit {
-                    needed,
-                    limit: limits.max_support,
-                });
-            }
-            if needed > limits.max_intermediate {
-                return Err(AnalysisError::SupportLimit {
-                    needed,
-                    limit: limits.max_intermediate,
-                });
-            }
-            if needed > limits.max_work {
+            if body.masses.len() > limits.max_work {
                 return Err(AnalysisError::WorkLimit);
             }
+            charge_work(body.masses.len())?;
             let pause = if state.initial { 0 } else { backoff };
             for (i, m) in body.masses.iter().enumerate() {
                 let elapsed = state
@@ -597,16 +646,32 @@ fn retry_pmf(
                     (elapsed, m.outcome)
                 };
                 let active = attempt + 1 < max_attempts && retryable.contains(&outcome);
-                next.push(State {
-                    duration,
-                    outcome,
-                    p: mul_bounds(state.p, body.probability_bounds[i]),
-                    active,
-                    initial: false,
-                });
+                let key = (duration, outcome, active, false);
+                let needed = next
+                    .len()
+                    .checked_add(usize::from(!next.contains_key(&key)))
+                    .ok_or(AnalysisError::WorkLimit)?;
+                let limit = limits.max_support.min(limits.max_intermediate);
+                if needed > limit {
+                    return Err(AnalysisError::SupportLimit { needed, limit });
+                }
+                add_mass_bounds(
+                    &mut next,
+                    key,
+                    mul_bounds(state.p, body.probability_bounds[i]),
+                );
             }
         }
-        states = next;
+        states = next
+            .into_iter()
+            .map(|((duration, outcome, active, initial), p)| State {
+                duration,
+                outcome,
+                p,
+                active,
+                initial,
+            })
+            .collect();
     }
     let mut merged = BTreeMap::new();
     for state in states {
@@ -645,6 +710,7 @@ fn hedge_pmf(
             limit: limits.max_intermediate,
         });
     }
+    charge_work(needed)?;
     let mut merged = BTreeMap::new();
     for (i, a) in primary.masses.iter().enumerate() {
         for (j, b) in backup.masses.iter().enumerate() {
@@ -738,7 +804,10 @@ fn mix_pmfs(arms: Vec<(f64, Pmf)>, limits: Limits) -> Result<Pmf, AnalysisError>
     if arms.is_empty() {
         return Err(AnalysisError::Empty);
     }
-    let mut total = ProbabilityBounds { lower: 0.0, upper: 0.0 };
+    let mut total = ProbabilityBounds {
+        lower: 0.0,
+        upper: 0.0,
+    };
     let mut diagnostic_total = 0.0;
     for (weight, _) in &arms {
         if !weight.is_finite() || !(0.0..=1.0).contains(weight) {
@@ -774,6 +843,7 @@ fn mix_pmfs(arms: Vec<(f64, Pmf)>, limits: Limits) -> Result<Pmf, AnalysisError>
         if support > limits.max_work {
             return Err(AnalysisError::WorkLimit);
         }
+        charge_work(pmf.masses.len())?;
         if weight == 0.0 {
             continue;
         }
@@ -828,6 +898,57 @@ mod tests {
     use super::*;
     fn pmf(masses: Vec<Mass>) -> Pmf {
         Pmf::new(masses).unwrap()
+    }
+    #[test]
+    fn terminal_and_cancelled_outcomes_cannot_trigger_retries() {
+        let body = pmf(vec![Mass {
+            duration_ms: 1,
+            outcome: Outcome::TerminalError,
+            probability: 1.0,
+        }]);
+        for outcome in [Outcome::TerminalError, Outcome::Cancelled, Outcome::Timeout] {
+            assert!(matches!(
+                retry_pmf(body.clone(), 2, 0, &[outcome], None, Limits::default()),
+                Err(AnalysisError::Unsupported(_))
+            ));
+        }
+    }
+    #[test]
+    fn work_budget_accumulates_across_operations() {
+        let p = pmf(vec![Mass {
+            duration_ms: 1,
+            outcome: Outcome::Success,
+            probability: 1.0,
+        }]);
+        let limits = Limits {
+            max_work: 2,
+            ..Limits::default()
+        };
+        let _scope =
+            ENDPOINT_WORK.with(|counter| WorkScope(counter.replace(Some((0, limits.max_work)))));
+        p.compose(
+            &p,
+            Completion::Sequential,
+            Some(Dependence::Independent),
+            limits,
+        )
+        .unwrap();
+        p.compose(
+            &p,
+            Completion::Sequential,
+            Some(Dependence::Independent),
+            limits,
+        )
+        .unwrap();
+        assert_eq!(
+            p.compose(
+                &p,
+                Completion::Sequential,
+                Some(Dependence::Independent),
+                limits
+            ),
+            Err(AnalysisError::WorkLimit)
+        );
     }
     #[test]
     fn sequential_sum_and_parallel_max_preserve_outcomes() {
@@ -1614,4 +1735,3 @@ mod tests {
         assert!(bound.lower <= exact && exact <= bound.upper);
     }
 }
-

@@ -24,3 +24,7 @@ Canonicalize paths before writes and guard against traversal and symlink escape.
 ## Supply chain and reporting
 
 Review dependencies, licenses, action versions, and permissions. CI should use least privilege, especially for forked changes. Security controls listed here are requirements and have not been independently audited.
+
+## M2 implemented controls
+
+The CLI uses a bounded configuration read before parsing. The TOML frontend rejects numeric literals that round to a zero/one boundary while representing a different real value. Endpoint composition charges a cumulative work budget, and retry states are merged to reduce memory growth. Library PMFs cannot be deserialized into unchecked private probability bounds.

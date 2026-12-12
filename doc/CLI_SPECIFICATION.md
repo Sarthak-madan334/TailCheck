@@ -30,3 +30,7 @@ Treat JSON keys, diagnostic codes, and exit values as interfaces. Add fields com
 PASS requires the outward-rounded upper miss bound to be at most the budget. FAIL requires the lower bound to exceed it. Otherwise the result is INCONCLUSIVE. Input errors are INVALID, unsupported semantics are UNSUPPORTED. Exit codes: 0 successful init/validate or all analyzed endpoints PASS; 1 FAIL; 2 INCONCLUSIVE; 3 invalid input or I/O; 4 unsupported behavior. The branch-level exit code takes the highest-severity result.
 
 The numerical model encloses each parsed interior probability in its adjacent floating-point values, preserves exact zero and one, and rounds composition interval arithmetic outward. A valid distribution must admit total mass one within those input enclosures; malformed mass is rejected without normalization.
+
+## M2 review fixes
+
+The CLI caps configuration input at 1 MiB while reading. The analyzer distinguishes `INVALID` for invalid distribution or missing reference (exit 3), `INCONCLUSIVE` for resource limits or missing independence (exit 2), and `UNSUPPORTED` for unsupported semantics (exit 4). The work cap is cumulative for each endpoint analysis.

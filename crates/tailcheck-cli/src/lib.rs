@@ -3,7 +3,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use std::{
     fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::PathBuf,
 };
 use tailcheck_analysis::{Dependence, Limits, evaluate_endpoint};
@@ -149,7 +149,7 @@ fn analyze(
     format: Format,
     out: &mut impl Write,
 ) -> u8 {
-    let input = match fs::read_to_string(&path) {
+    let input = match read_config(&path) {
         Ok(v) => v,
         Err(e) => {
             let d = Diagnostic {
@@ -206,20 +206,30 @@ fn analyze(
                     latency_miss_upper: latency.upper,
                     unsuccessful_lower: unsuccessful.lower,
                     unsuccessful_upper: unsuccessful.upper,
-                    assumptions: vec!["independent dependency outcomes, repeated executions, and stochastic choices"],
+                    assumptions: vec![
+                        "independent dependency outcomes, repeated executions, and stochastic choices",
+                    ],
                     diagnostics: Vec::new(),
                 }
             }
             Err(e) => {
-                let unsupported = matches!(&e, tailcheck_analysis::AnalysisError::Unsupported(_));
-                status = status.max(if unsupported { 4 } else { 2 });
+                use tailcheck_analysis::AnalysisError;
+                let verdict = match &e {
+                    AnalysisError::Unsupported(_) => "UNSUPPORTED",
+                    AnalysisError::Empty
+                    | AnalysisError::InvalidProbability
+                    | AnalysisError::InvalidMass(_)
+                    | AnalysisError::MissingReference(_) => "INVALID",
+                    _ => "INCONCLUSIVE",
+                };
+                status = status.max(match verdict {
+                    "UNSUPPORTED" => 4,
+                    "INVALID" => 3,
+                    _ => 2,
+                });
                 EndpointResult {
                     endpoint: id.as_str(),
-                    verdict: if unsupported {
-                        "UNSUPPORTED"
-                    } else {
-                        "INCONCLUSIVE"
-                    },
+                    verdict,
                     lower: 0.0,
                     upper: 1.0,
                     budget: slo.max_miss_probability,
@@ -228,7 +238,9 @@ fn analyze(
                     unsuccessful_lower: 0.0,
                     unsuccessful_upper: 1.0,
                     assumptions: if independent {
-                        vec!["independent dependency outcomes, repeated executions, and stochastic choices"]
+                        vec![
+                            "independent dependency outcomes, repeated executions, and stochastic choices",
+                        ]
                     } else {
                         Vec::new()
                     },
@@ -273,8 +285,21 @@ fn analyze(
     }
     status
 }
+fn read_config(path: &PathBuf) -> io::Result<String> {
+    const MAX_BYTES: usize = 1_048_576;
+    let file = fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take((MAX_BYTES + 1) as u64).read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "configuration exceeds 1 MiB",
+        ));
+    }
+    String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
 fn validate(path: PathBuf, format: Format, out: &mut impl Write) -> u8 {
-    let input = match fs::read_to_string(&path) {
+    let input = match read_config(&path) {
         Ok(v) => v,
         Err(e) => {
             let d = Diagnostic {
@@ -499,4 +524,3 @@ mod tests {
         let _ = fs::remove_file(path);
     }
 }
-
