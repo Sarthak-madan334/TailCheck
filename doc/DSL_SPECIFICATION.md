@@ -22,3 +22,8 @@ The parser caps input size, nesting, and node count. The validator estimates exp
 ## Compatibility
 
 Treat field names and enum spellings as public API. Bump the schema version for incompatible changes and retain valid and invalid fixtures for every supported operation.
+
+
+## M2 analysis interpretation
+
+The analyzer consumes the outcome-labelled duration rows and the operations lowered from each endpoint. Durations are milliseconds; each dependency distribution must be finite and have probability mass one. Sequential stops after a non-success, parallel-all waits for each child, and retry/timeout/hedge follow the rules in the mathematical model. Pass `--assume-independent` to declare independence across modeled executions. Repeated named branch conditions, bounded-unknown counts, and continuing timeout/hedge work are unsupported. Structural `validate` does not calculate any SLO result. M2 analysis currently returns the universal sound interval `[0, 1]` and `INCONCLUSIVE` because no certified rounding backend exists.
