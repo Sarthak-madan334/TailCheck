@@ -25,22 +25,8 @@ For sequential independent durations, latency is a sum and requires convolution.
 
 A later verifier must use exact arithmetic or outward-rounded bounds where needed. It must check probability mass, monotone CDFs, support limits, and numerical error. M1 stores distributions but implements no mathematical composition or endpoint verdict.
 
-## M2 implemented subset
+## M2 finite probability arithmetic
 
-The analysis crate composes finite PMFs under an explicit independent-execution assertion. Sequential durations add and stop accumulating after an unsuccessful result. Parallel-all durations use the maximum child duration. A repeat count PMF is evaluated for every count and mixed by its declared mass. Retry is modeled as independent attempts and only configured retryable outcomes trigger another attempt. Timeout with continuing work and hedge with continuing work are unsupported because their residual load is not represented in the endpoint PMF.
+M2 composes finite duration/outcome PMFs under an explicit independence assertion. Each interior f64 probability represents a real input enclosed by its adjacent floating-point values; zero and one are exact. Nonnegative interval products and sums are widened to adjacent representable values at every operation. Endpoint miss, latency-only miss, and unsuccessful-outcome probabilities sum the corresponding intervals outward. These bounds are conditional on the declared contracts and independence assertion.
 
-M2 widens the calculated miss mass by a floating-point summation allowance. This is a conservative engineering interval, not a formal proof certificate. The CLI reports bounds and assumptions. M3 remains necessary for dependence bounds and stronger numerical guarantees.
-
-
-## M2 operation rules and limits
-
-Sequential nodes execute children in order and stop on the first non-success result; elapsed time ends at that result. Parallel-all nodes wait for all children and report the maximum completion duration. A successful result on any hedge side wins as soon as it completes; a failed side does not end the hedge while the other side is running. If both hedge sides fail, the composed result waits for both and retains an unsuccessful outcome. Retries stop on success or any outcome outside the configured retryable set, include backoff before each subsequent attempt, and return the final attempt outcome when attempts are exhausted. The optional retry deadline caps elapsed duration and produces timeout when exceeded.
-
-A timeout maps slow completion to a timeout at its deadline. Continuing timeout work is unsupported. Continuing hedge work is unsupported. Branch weights mix the selected arm probabilities. Repeated use of the same named condition is unsupported because the schema does not provide a joint condition law. Bounded unknown repeat counts are unsupported; finite distributions are integrated point by point. Zero probability arms are valid but contribute no mass. All supports and probability totals are validated at every PMF boundary. Analysis work and support caps fail closed.
-
-M2 separately reports latency-tail and unsuccessful-outcome probabilities. Its current floating-point widening is an engineering allowance, not a certified directed-rounding proof; verdicts therefore describe the implemented model and must not be represented as a formal guarantee. A sound proof-grade arithmetic backend and dependence bounds remain later work.
-
-
-## Certified-bound status
-
-The current composer uses finite floating-point PMFs and exposes estimated helper calculations for tests and diagnostics. Those values do not constitute proof-grade bounds. Endpoint evaluation therefore returns the universally sound interval `[0, 1]`, and the CLI verdict is `INCONCLUSIVE`. No estimated result may produce PASS or FAIL. Proof-grade outward rounding is required before those verdicts can be enabled.
+Sequential execution stops at the first non-success. Parallel-all waits for every child and uses maximum duration with explicit unsuccessful outcome precedence. Repeat integrates every finite count. Retry handles eligible retryable outcomes, backoff, attempts, and an optional global deadline. Timeout and hedge return UNSUPPORTED when continuing work requires an unmodeled joint effect. Repeated shared branch conditions and bounded-unknown count laws are unsupported. PASS only follows a sound upper bound within budget; FAIL only follows a sound lower bound above budget. Otherwise analysis is inconclusive.

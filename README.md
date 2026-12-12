@@ -4,7 +4,7 @@
 
 TailCheck is a local Rust tool for validating load-scoped performance contracts and composing supported operation graphs. The M2 branch adds outcome-aware finite-distribution analysis, but does not yet compare Git revisions or provide certified SLO verdicts.
 
-**Status:** M1 and an initial M2 implementation are present on the `m2-probability-composition` branch. M2 analysis currently returns `INCONCLUSIVE` with the sound universal interval `[0, 1]` because certified arithmetic is not implemented. It does not provide formal SLO pass/fail verdicts.
+**Status:** M1 validation and M2 finite outcome composition are implemented on `m2-probability-composition`. M2 emits conditional outward-rounded probability bounds and PASS/FAIL only when the bound clears the declared budget. Results require the stated independence and load assumptions; unsupported cases remain explicit.
 
 ## Why
 
