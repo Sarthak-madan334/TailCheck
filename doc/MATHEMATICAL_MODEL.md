@@ -24,3 +24,15 @@ For sequential independent durations, latency is a sum and requires convolution.
 ## Numerical guarantees
 
 A later verifier must use exact arithmetic or outward-rounded bounds where needed. It must check probability mass, monotone CDFs, support limits, and numerical error. M1 stores distributions but implements no mathematical composition or endpoint verdict.
+
+## M2 finite probability arithmetic
+
+M2 composes finite duration/outcome PMFs under an explicit independence assertion. Each interior f64 probability represents a real input enclosed by its adjacent floating-point values; zero and one are exact. Nonnegative interval products and sums are widened to adjacent representable values at every operation. Endpoint miss, latency-only miss, and unsuccessful-outcome probabilities sum the corresponding intervals outward. These bounds are conditional on the declared contracts and independence assertion.
+
+Sequential execution stops at the first non-success. Parallel-all waits for every child and uses maximum duration with explicit unsuccessful outcome precedence. Repeat integrates every finite count. Retry handles eligible retryable outcomes, backoff, attempts, and an optional global deadline. Timeout and hedge return UNSUPPORTED when continuing work requires an unmodeled joint effect. Repeated shared branch conditions and bounded-unknown count laws are unsupported. PASS only follows a sound upper bound within budget; FAIL only follows a sound lower bound above budget. Otherwise analysis is inconclusive.
+
+## M2 review fixes
+
+The TOML frontend rejects a non-boundary decimal that rounds to binary zero or one. This prevents an underflowed positive failure mass from disappearing before probability composition. Zero and one remain valid when the literal denotes the exact boundary. Public PMFs are serialized but cannot be deserialized into unchecked interval state.
+
+Only `retryable_error` may trigger another retry; success, terminal error, timeout, and cancellation stop immediately. The final exhausted retryable attempt retains that outcome. Resource work is charged cumulatively per endpoint, and equal retry states are combined after each attempt.

@@ -1,0 +1,14 @@
+[package]
+name = "tailcheck-analysis"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+tailcheck-ir = { path = "../tailcheck-ir" }
+tailcheck-contracts = { path = "../tailcheck-contracts" }
+
+[lints]
+workspace = true

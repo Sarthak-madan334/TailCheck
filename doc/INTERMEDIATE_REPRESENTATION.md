@@ -24,3 +24,7 @@ Repeats retain fixed, finite-distribution, or bounded-unknown counts and a seria
 ## Evolution
 
 Adding a variant requires updating serde behavior, child traversal, graph edge construction, load accounting, validation, and fixtures. Do not add analysis assumptions to the language-neutral IR unless every frontend can express them consistently.
+
+## M2 analysis output
+
+M2 evaluates an endpoint root into a finite outcome-labelled PMF with outward-rounded mass intervals. Sequential stops after non-success; parallel-all waits for all children. The CLI reports lower/upper deadline-miss bounds, budget, verdict, distinct latency/outcome bounds, assumptions, and diagnostics. Explicit independence is required. Multiple branch conditions without a joint law, unknown count distributions, and continuing timeout/hedge work are unsupported.

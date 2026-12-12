@@ -22,3 +22,12 @@ The parser caps input size, nesting, and node count. The validator estimates exp
 ## Compatibility
 
 Treat field names and enum spellings as public API. Bump the schema version for incompatible changes and retain valid and invalid fixtures for every supported operation.
+
+
+## M2 analysis interpretation
+
+The analyzer consumes finite joint duration/outcome rows. Its numerical interpretation encloses each interior probability between adjacent representable binary floats, keeps zero and one exact, and requires normalized mass to be possible within those enclosures. Sequential execution stops on a non-success, parallel-all waits for every child, and repeat integrates every count point. Retry, timeout, and hedge follow the mathematical model. Use `--assume-independent` to assert independent dependency outcomes, repeat/retry executions, count selection, and branch choices. Bounded-unknown counts, multiple branch conditions without a joint law, and continuing timeout/hedge work are unsupported. `validate` remains structural.
+
+## M2 input safeguards
+
+`retryable_outcomes` accepts only `retryable_error`. A floating-point literal that rounds to zero or one without denoting that exact boundary is rejected, including an underflowed positive mass. This conservative rule also applies to other numeric TOML fields because conversion to binary floats occurs during parsing. Use exact `0.0` and `1.0` for boundary probabilities.

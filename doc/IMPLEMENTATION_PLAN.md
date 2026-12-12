@@ -15,3 +15,7 @@ No latency composition, robust probability bounds, SLO verdict, Git diff, statis
 ## Acceptance state
 
 Code and fixtures are present, but M1 is not accepted until formatting, compilation, lint, unit/integration/property tests, docs, and CI pass on a Rust 1.85+ toolchain. Current toolchain limitation and checks not run are recorded in [M1 implementation report](M1_IMPLEMENTATION_REPORT.md).
+
+## M2 implementation
+
+The branch adds finite outcome-PMF composition, outward-rounded probability bounds, separate latency and unsuccessful probabilities, explicit independence, CLI verdicts, and configurable resource caps. Continuing timeout/hedge effects, unknown count laws, and joint branch-condition laws return unsupported. M3 dependence tiers, queueing, Git analysis, and later frontends remain excluded.

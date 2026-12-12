@@ -16,3 +16,7 @@ Probability analysis needs exact tiny-model oracles, edge cases at zero and one,
 ## CI and evidence
 
 CI currently formats, compiles, lints, tests, and builds docs on three operating systems. Keep the reference simulator independent. Record failures and limitations accurately. A passing test suite verifies only the covered behaviors and does not prove the model matches production.
+
+## M2 correctness evidence
+
+Deterministic tiny-model enumeration checks sequence and parallel deadline risk against the analyzer's interval. Unit cases cover each outcome class, repeat counts, branch weights, retry stopping and exhaustion, timeout boundaries, hedge winners and failures, zero weights, invalid probability mass, nonfinite inputs, and resource caps. CLI tests distinguish validation, inconclusive missing assumptions, and PASS under explicit independence. The oracle does not reuse the analyzer's lowering or composition functions. CI runs format, check, warnings-denied Clippy, tests, and docs on the configured matrix.

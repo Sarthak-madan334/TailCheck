@@ -24,3 +24,7 @@ The implementation does not compose latency distributions, calculate deadline-mi
 ## Reporting rule
 
 Every later result must state workload, load range, deployment, provenance, dependence tier, unsupported constructs, and any numerical or solver limits. An interval that straddles the budget is inconclusive. Absence of evidence must never become zero risk.
+
+## M2 limits
+
+M2 composes finite supports under the explicit independent-execution assumption. Bounded unknown repeat counts, multiple branch conditions without a joint law, and continuing timeout or hedge work are unsupported. The CLI caps support, intermediate size, operation visits, and work. Outward-rounded numerical bounds enclose the parsed probability values under standard correctly rounded binary floating-point arithmetic; they do not account for errors or drift in the source evidence itself. No queueing, statistical confidence, production cancellation side effects, or correlated dependence tier is calculated.

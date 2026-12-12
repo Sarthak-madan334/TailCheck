@@ -12,6 +12,8 @@ Exit codes: 0 valid/success; 3 input, validation, or I/O failure; 4 unsupported 
 
 `init` writes a starter schema to the requested path and refuses to replace an existing file unless `--force` is present. `validate` reads UTF-8 TOML and reports schema, contract, load-range, and graph diagnostics. Both commands support text output and machine-readable JSON. Help and version output come from the command parser.
 
+`analyze --config FILE --assume-independent` runs M2 endpoint composition. Omitting the assumption flag returns an inconclusive result when composition requires a joint model. JSON sets `analysis_performed` to true and reports endpoint bounds, budget, verdict, assumptions, and diagnostics. `validate` remains structural validation and reports `analysis_performed: false`.
+
 ## Exit and output contract
 
 Exit code 0 means the file passed structural validation. Code 3 covers invalid input and file errors. Code 4 marks unsupported operation constructs. The JSON result includes `analysis_performed: false`; successful text output also states that no SLO analysis ran. Automation must not interpret validation success as a latency guarantee.
@@ -19,3 +21,16 @@ Exit code 0 means the file passed structural validation. Code 3 covers invalid i
 ## Future compatibility
 
 Treat JSON keys, diagnostic codes, and exit values as interfaces. Add fields compatibly or version the output schema when meaning changes. Future diff and analysis commands need separate documented exit outcomes for fail, inconclusive, and unsupported results.
+
+
+## M2 analyze command
+
+`tailcheck analyze --config FILE --assume-independent` evaluates finite operation graphs under an explicit independence assertion covering dependency outcomes, repeat/retry executions, count selection, and branch choices. `--max-support`, `--max-intermediate`, `--max-operations`, and `--max-work` limit analysis resources. JSON sets `analysis_performed: true` and reports each endpoint's `lower`, `upper`, `budget`, `verdict`, latency-miss and unsuccessful-outcome bounds, assumptions, and diagnostics. `validate` keeps `analysis_performed: false`.
+
+PASS requires the outward-rounded upper miss bound to be at most the budget. FAIL requires the lower bound to exceed it. Otherwise the result is INCONCLUSIVE. Input errors are INVALID, unsupported semantics are UNSUPPORTED. Exit codes: 0 successful init/validate or all analyzed endpoints PASS; 1 FAIL; 2 INCONCLUSIVE; 3 invalid input or I/O; 4 unsupported behavior. The branch-level exit code takes the highest-severity result.
+
+The numerical model encloses each parsed interior probability in its adjacent floating-point values, preserves exact zero and one, and rounds composition interval arithmetic outward. A valid distribution must admit total mass one within those input enclosures; malformed mass is rejected without normalization.
+
+## M2 review fixes
+
+The CLI caps configuration input at 1 MiB while reading. The analyzer distinguishes `INVALID` for invalid distribution or missing reference (exit 3), `INCONCLUSIVE` for resource limits or missing independence (exit 2), and `UNSUPPORTED` for unsupported semantics (exit 4). The work cap is cumulative for each endpoint analysis.
