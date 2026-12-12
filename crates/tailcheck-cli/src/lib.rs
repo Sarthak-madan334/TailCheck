@@ -11,7 +11,7 @@ use tailcheck_analysis::{evaluate_endpoint, Dependence, Limits};
 pub struct Args{#[arg(long,global=true,value_enum,default_value="text")]pub format:Format,#[command(subcommand)]pub command:Command}
 #[derive(Debug,Clone,Copy,ValueEnum)]pub enum Format{Text,Json}
 #[derive(Debug,Subcommand)]
-pub enum Command{Init{#[arg(long,default_value="tailcheck.toml")]path:PathBuf,#[arg(long)]force:bool},Validate{#[arg(long,default_value="tailcheck.toml")]config:PathBuf},Analyze{#[arg(long,default_value="tailcheck.toml")]config:PathBuf,#[arg(long)]assume_independent:bool}}
+pub enum Command{Init{#[arg(long,default_value="tailcheck.toml")]path:PathBuf,#[arg(long)]force:bool},Validate{#[arg(long,default_value="tailcheck.toml")]config:PathBuf},Analyze{#[arg(long,default_value="tailcheck.toml")]config:PathBuf,#[arg(long)]assume_independent:bool,#[arg(long,default_value_t=100_000)]max_support:usize,#[arg(long,default_value_t=100_000)]max_intermediate:usize,#[arg(long,default_value_t=100_000)]max_operations:usize,#[arg(long,default_value_t=1_000_000)]max_work:usize}}
 
 /// Executes a parsed command; return value is the documented process exit code.
 pub fn run(args:Args)->u8{let stdout=io::stdout();let mut out=stdout.lock();execute(args,&mut out)}
@@ -19,7 +19,7 @@ pub fn run(args:Args)->u8{let stdout=io::stdout();let mut out=stdout.lock();exec
 pub fn execute(args:Args,out:&mut impl Write)->u8{match args.command{
  Command::Init{path,force}=>init(path,force,args.format,out),
  Command::Validate{config}=>validate(config,args.format,out),
- Command::Analyze{config,assume_independent}=>analyze(config,assume_independent,args.format,out),
+ Command::Analyze{config,assume_independent,max_support,max_intermediate,max_operations,max_work}=>analyze(config,assume_independent,Limits{max_support,max_intermediate,max_operations,max_work},args.format,out),
 }}
 fn init(path:PathBuf,force:bool,format:Format,out:&mut impl Write)->u8{
  let result=if force{fs::write(&path,STARTER)}else{use std::fs::OpenOptions;match OpenOptions::new().write(true).create_new(true).open(&path){Ok(mut f)=>f.write_all(STARTER.as_bytes()),Err(e)=>Err(e)}};
@@ -27,13 +27,13 @@ fn init(path:PathBuf,force:bool,format:Format,out:&mut impl Write)->u8{
 }
 #[derive(Serialize)]struct EndpointResult<'a>{endpoint:&'a str,verdict:&'static str,lower:f64,upper:f64,budget:f64,assumptions:Vec<&'static str>,diagnostics:Vec<String>}
 #[derive(Serialize)]struct AnalysisOutput<'a>{schema_version:u32,valid:bool,analysis_performed:bool,endpoints:Vec<EndpointResult<'a>>}
-fn analyze(path:PathBuf,independent:bool,format:Format,out:&mut impl Write)->u8{
+fn analyze(path:PathBuf,independent:bool,limits:Limits,format:Format,out:&mut impl Write)->u8{
  let input=match fs::read_to_string(&path){Ok(v)=>v,Err(e)=>{let d=Diagnostic{code:"TCCLI_READ".into(),path:path.display().to_string(),message:e.to_string()};emit_failure(format,&[d],out);return 3}};
  let project=match parse_str(&input){Ok(v)=>v,Err(e)=>{emit_failure(format,&e,out);return 3}};
  let mut results=Vec::new();let mut status=0u8;
  for (id,slo) in &project.contracts.endpoints{
   let dependence=independent.then_some(Dependence::Independent);
-  let result=evaluate_endpoint(id,slo,&project.graph,&project.contracts,dependence,Limits::default());
+  let result=evaluate_endpoint(id,slo,&project.graph,&project.contracts,dependence,limits);
   let row=match result{
    Ok((_pmf,b))=>{let verdict=if b.upper<=slo.max_miss_probability{"PASS"}else if b.lower>slo.max_miss_probability{"FAIL"}else{"INCONCLUSIVE"};if verdict=="FAIL"{status=status.max(1)}else if verdict=="INCONCLUSIVE"{status=status.max(2)}EndpointResult{endpoint:id.as_str(),verdict,lower:b.lower,upper:b.upper,budget:slo.max_miss_probability,assumptions:vec!["independent dependency executions"],diagnostics:Vec::new()}},
    Err(e)=>{let unsupported=matches!(&e,tailcheck_analysis::AnalysisError::Unsupported(_));status=status.max(if unsupported{4}else{2});EndpointResult{endpoint:id.as_str(),verdict:if unsupported{"UNSUPPORTED"}else{"INCONCLUSIVE"},lower:0.0,upper:1.0,budget:slo.max_miss_probability,assumptions:if independent{vec!["independent dependency executions"]}else{Vec::new()},diagnostics:vec![format!("{e:?}")]}}
