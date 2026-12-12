@@ -4,13 +4,14 @@ use serde::Serialize;
 use std::{fs,io::{self,Write},path::PathBuf};
 use tailcheck_dsl::{parse_str,ValidatedProject};
 use tailcheck_ir::Diagnostic;
+use tailcheck_analysis::{evaluate_endpoint, Dependence, Limits};
 
 #[derive(Debug,Parser)]
 #[command(name="tailcheck",version,about="Validate load-scoped performance contracts and execution models")]
 pub struct Args{#[arg(long,global=true,value_enum,default_value="text")]pub format:Format,#[command(subcommand)]pub command:Command}
 #[derive(Debug,Clone,Copy,ValueEnum)]pub enum Format{Text,Json}
 #[derive(Debug,Subcommand)]
-pub enum Command{Init{#[arg(long,default_value="tailcheck.toml")]path:PathBuf,#[arg(long)]force:bool},Validate{#[arg(long,default_value="tailcheck.toml")]config:PathBuf}}
+pub enum Command{Init{#[arg(long,default_value="tailcheck.toml")]path:PathBuf,#[arg(long)]force:bool},Validate{#[arg(long,default_value="tailcheck.toml")]config:PathBuf},Analyze{#[arg(long,default_value="tailcheck.toml")]config:PathBuf,#[arg(long)]assume_independent:bool}}
 
 /// Executes a parsed command; return value is the documented process exit code.
 pub fn run(args:Args)->u8{let stdout=io::stdout();let mut out=stdout.lock();execute(args,&mut out)}
@@ -18,10 +19,29 @@ pub fn run(args:Args)->u8{let stdout=io::stdout();let mut out=stdout.lock();exec
 pub fn execute(args:Args,out:&mut impl Write)->u8{match args.command{
  Command::Init{path,force}=>init(path,force,args.format,out),
  Command::Validate{config}=>validate(config,args.format,out),
+ Command::Analyze{config,assume_independent}=>analyze(config,assume_independent,args.format,out),
 }}
 fn init(path:PathBuf,force:bool,format:Format,out:&mut impl Write)->u8{
  let result=if force{fs::write(&path,STARTER)}else{use std::fs::OpenOptions;match OpenOptions::new().write(true).create_new(true).open(&path){Ok(mut f)=>f.write_all(STARTER.as_bytes()),Err(e)=>Err(e)}};
  match result{Ok(())=>{if matches!(format,Format::Json){let _=writeln!(out,r#"{{"schema_version":1,"created":true,"path":{}}}"#,json_string(&path.display().to_string()));}else{let _=writeln!(out,"Created {}",path.display());}0},Err(e)=>{let d=Diagnostic{code:"TCCLI_INIT".into(),path:path.display().to_string(),message:e.to_string()};emit_failure(format,&[d],out);3}}
+}
+#[derive(Serialize)]struct EndpointResult<'a>{endpoint:&'a str,verdict:&'static str,lower:f64,upper:f64,budget:f64,assumptions:Vec<&'static str>,diagnostics:Vec<String>}
+#[derive(Serialize)]struct AnalysisOutput<'a>{schema_version:u32,valid:bool,analysis_performed:bool,endpoints:Vec<EndpointResult<'a>>}
+fn analyze(path:PathBuf,independent:bool,format:Format,out:&mut impl Write)->u8{
+ let input=match fs::read_to_string(&path){Ok(v)=>v,Err(e)=>{let d=Diagnostic{code:"TCCLI_READ".into(),path:path.display().to_string(),message:e.to_string()};emit_failure(format,&[d],out);return 3}};
+ let project=match parse_str(&input){Ok(v)=>v,Err(e)=>{emit_failure(format,&e,out);return 3}};
+ let mut results=Vec::new();let mut status=0u8;
+ for (id,slo) in &project.contracts.endpoints{
+  let dependence=independent.then_some(Dependence::Independent);
+  let result=evaluate_endpoint(id,slo,&project.graph,&project.contracts,dependence,Limits::default());
+  let row=match result{
+   Ok((_pmf,b))=>{let verdict=if b.upper<=slo.max_miss_probability{"PASS"}else if b.lower>slo.max_miss_probability{"FAIL"}else{"INCONCLUSIVE"};if verdict=="FAIL"{status=status.max(1)}else if verdict=="INCONCLUSIVE"{status=status.max(2)}EndpointResult{endpoint:id.as_str(),verdict,lower:b.lower,upper:b.upper,budget:slo.max_miss_probability,assumptions:vec!["independent dependency executions"],diagnostics:Vec::new()}},
+   Err(e)=>{let unsupported=matches!(&e,tailcheck_analysis::AnalysisError::Unsupported(_));status=status.max(if unsupported{4}else{2});EndpointResult{endpoint:id.as_str(),verdict:if unsupported{"UNSUPPORTED"}else{"INCONCLUSIVE"},lower:0.0,upper:1.0,budget:slo.max_miss_probability,assumptions:if independent{vec!["independent dependency executions"]}else{Vec::new()},diagnostics:vec![format!("{e:?}")]}}
+  };results.push(row);
+ }
+ let value=AnalysisOutput{schema_version:1,valid:true,analysis_performed:true,endpoints:results};
+ match format{Format::Json=>{let _=serde_json::to_writer(&mut *out,&value);let _=writeln!(out);},Format::Text=>{for e in &value.endpoints{let _=writeln!(out,"{} {} [{:.8}, {:.8}] budget {:.8}{}",e.endpoint,e.verdict,e.lower,e.upper,e.budget,if e.assumptions.is_empty(){" (independence not asserted)"}else{" (independence assumed)"});for d in &e.diagnostics{let _=writeln!(out,"  {d}");}}}}
+ status
 }
 fn validate(path:PathBuf,format:Format,out:&mut impl Write)->u8{
  let input=match fs::read_to_string(&path){Ok(v)=>v,Err(e)=>{let d=Diagnostic{code:"TCCLI_READ".into(),path:path.display().to_string(),message:format!("cannot read configuration: {e}")};emit_failure(format,&[d],out);return 3}};
