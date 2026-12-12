@@ -1,3 +1,6 @@
+Warning: truncated output (original token count: 10828)
+Total output lines: 1344
+
 //! Strict TOML parser, semantic validator and lowering into the execution IR.
 
 use serde::Deserialize;
@@ -492,6 +495,9 @@ fn lower_op(
             return None;
         }
     };
+    if validate_operation_fields(&raw, path, errors) {
+        return None;
+    }
     macro_rules! child {
         ($raw:expr,$suffix:expr,$kind:expr,$ordinal:expr) => {{
             let child_path = format!("{path}.{}", $suffix);
@@ -600,99 +606,7 @@ fn lower_op(
         "branch" => {
             let (Some(condition), Some(p), Some(yes), Some(no)) =
                 (raw.condition, raw.probability_yes, raw.yes, raw.no)
-            else {
-                fail(
-                    "branch requires condition, probability_yes, yes and no".into(),
-                    errors,
-                );
-                return None;
-            };
-            if condition.trim().is_empty() {
-                fail("branch condition must not be empty".into(), errors);
-                return None;
-            }
-            if !probability(p) {
-                fail("probability_yes must be finite and in [0,1]".into(), errors);
-                return None;
-            }
-            let y = child!(yes, "yes", EdgeKind::BranchYes, 0)?;
-            let n = child!(no, "no", EdgeKind::BranchNo, 1)?;
-            Operation::Branch {
-                condition,
-                probability_yes: p,
-                yes: y,
-                no: n,
-            }
-        }
-        "mixture" => {
-            let Some(arms) = raw.arms else {
-                fail("mixture requires arms".into(), errors);
-                return None;
-            };
-            if arms.is_empty() {
-                fail("mixture must have at least one arm".into(), errors);
-                return None;
-            }
-            let mut result = Vec::new();
-            let mut sum = 0.0;
-            for (i, a) in arms.into_iter().enumerate() {
-                if !probability(a.probability) {
-                    fail(
-                        "mixture probabilities must be finite and in [0,1]".into(),
-                        errors,
-                    );
-                    continue;
-                }
-                sum += a.probability;
-                let Some(id) = child!(
-                    a.operation,
-                    &format!("arm.{i}"),
-                    EdgeKind::Mixture,
-                    i as u32
-                ) else {
-                    continue;
-                };
-                result.push(WeightedNode {
-                    probability: a.probability,
-                    node: id,
-                });
-            }
-            if (sum - 1.0).abs() > limits.probability_tolerance {
-                fail(format!("mixture weights sum to {sum}; expected 1"), errors);
-            }
-            Operation::Mixture { arms: result }
-        }
-        "retry" => {
-            let (Some(max), Some(backoff), Some(retryable), Some(body)) = (
-                raw.max_attempts,
-                raw.backoff_ms,
-                raw.retryable_outcomes,
-                raw.body,
-            ) else {
-                fail(
-                    "retry requires max_attempts, backoff_ms, retryable_outcomes and body".into(),
-                    errors,
-                );
-                return None;
-            };
-            if max == 0
-                || retryable.is_empty()
-                || retryable
-                    .iter()
-                    .any(|outcome| *outcome != Outcome::RetryableError)
-                || raw.global_deadline_ms == Some(0)
-            {
-                fail(
-                    "retry needs positive max_attempts and only retryable_error outcomes".into(),
-                    errors,
-                );
-                return None;
-            }
-            let id = child!(body, "body", EdgeKind::Retry, 0)?;
-            Operation::Retry {
-                max_attempts: max,
-                backoff_ms: backoff,
-                retryable_outcomes: retryable,
+            e…828 tokens truncated…          retryable_outcomes: retryable,
                 global_deadline_ms: raw.global_deadline_ms,
                 body: id,
             }
@@ -786,6 +700,58 @@ fn parse_cancel(s: &str) -> Option<CancelPolicy> {
         _ => None,
     }
 }
+
+/// Reject fields that are valid somewhere in the DSL but have no meaning for
+/// this operation. Silently ignoring them makes configuration typos dangerous.
+fn validate_operation_fields(raw: &RawOperation, path: &str, errors: &mut Vec<Diagnostic>) -> bool {
+    let allowed: &[&str] = match raw.kind.as_str() {
+        "call" => &["contract"],
+        "sequential" | "parallel_all" => &["children"],
+        "repeat" => &["count", "mode", "body"],
+        "branch" => &["condition", "probability_yes", "yes", "no"],
+        "mixture" => &["arms"],
+        "retry" => &["max_attempts", "backoff_ms", "retryable_outcomes", "global_deadline_ms", "body"],
+        "timeout" => &["deadline_ms", "body", "cancel"],
+        "hedge" => &["delay_ms", "primary", "backup", "cancel"],
+        "unknown" => &["reason"],
+        _ => return false,
+    };
+    let fields = [
+        ("contract", raw.contract.is_some()),
+        ("children", raw.children.is_some()),
+        ("count", raw.count.is_some()),
+        ("mode", raw.mode.is_some()),
+        ("body", raw.body.is_some()),
+        ("condition", raw.condition.is_some()),
+        ("probability_yes", raw.probability_yes.is_some()),
+        ("yes", raw.yes.is_some()),
+        ("no", raw.no.is_some()),
+        ("arms", raw.arms.is_some()),
+        ("max_attempts", raw.max_attempts.is_some()),
+        ("backoff_ms", raw.backoff_ms.is_some()),
+        ("retryable_outcomes", raw.retryable_outcomes.is_some()),
+        ("global_deadline_ms", raw.global_deadline_ms.is_some()),
+        ("deadline_ms", raw.deadline_ms.is_some()),
+        ("cancel", raw.cancel.is_some()),
+        ("delay_ms", raw.delay_ms.is_some()),
+        ("primary", raw.primary.is_some()),
+        ("backup", raw.backup.is_some()),
+        ("reason", raw.reason.is_some()),
+    ];
+    let mut invalid = false;
+    for (field, present) in fields {
+        if present && !allowed.contains(&field) {
+            errors.push(diag(
+                "TCDSL_SEMANTIC",
+                format!("{path}.{field}"),
+                format!("field {field} is not valid for operation kind {}", raw.kind),
+            ));
+            invalid = true;
+        }
+    }
+    invalid
+}
+
 fn probability(p: f64) -> bool {
     p.is_finite() && (0.0..=1.0).contains(&p)
 }
@@ -795,6 +761,32 @@ fn parse_count(
     path: &str,
     errors: &mut Vec<Diagnostic>,
 ) -> Option<CountSpec> {
+    let allowed: &[&str] = match raw.kind.as_str() {
+        "fixed" => &["value"],
+        "distribution" => &["points"],
+        "bounded_unknown" => &["min", "max"],
+        _ => &[],
+    };
+    let fields = [
+        ("value", raw.value.is_some()),
+        ("points", raw.points.is_some()),
+        ("min", raw.min.is_some()),
+        ("max", raw.max.is_some()),
+    ];
+    let mut invalid = false;
+    for (field, present) in fields {
+        if present && !allowed.contains(&field) {
+            errors.push(diag(
+                "TCDSL_SEMANTIC",
+                format!("{path}.count.{field}"),
+                format!("field {field} is not valid for count kind {}", raw.kind),
+            ));
+            invalid = true;
+        }
+    }
+    if invalid {
+        return None;
+    }
     match raw.kind.as_str() {
         "fixed" => raw
             .value
