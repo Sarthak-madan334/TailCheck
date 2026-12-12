@@ -25,7 +25,7 @@ fn init(path:PathBuf,force:bool,format:Format,out:&mut impl Write)->u8{
  let result=if force{fs::write(&path,STARTER)}else{use std::fs::OpenOptions;match OpenOptions::new().write(true).create_new(true).open(&path){Ok(mut f)=>f.write_all(STARTER.as_bytes()),Err(e)=>Err(e)}};
  match result{Ok(())=>{if matches!(format,Format::Json){let _=writeln!(out,r#"{{"schema_version":1,"created":true,"path":{}}}"#,json_string(&path.display().to_string()));}else{let _=writeln!(out,"Created {}",path.display());}0},Err(e)=>{let d=Diagnostic{code:"TCCLI_INIT".into(),path:path.display().to_string(),message:e.to_string()};emit_failure(format,&[d],out);3}}
 }
-#[derive(Serialize)]struct EndpointResult<'a>{endpoint:&'a str,verdict:&'static str,lower:f64,upper:f64,budget:f64,assumptions:Vec<&'static str>,diagnostics:Vec<String>}
+#[derive(Serialize)]struct EndpointResult<'a>{endpoint:&'a str,verdict:&'static str,lower:f64,upper:f64,budget:f64,latency_miss_lower:f64,latency_miss_upper:f64,unsuccessful_lower:f64,unsuccessful_upper:f64,assumptions:Vec<&'static str>,diagnostics:Vec<String>}
 #[derive(Serialize)]struct AnalysisOutput<'a>{schema_version:u32,valid:bool,analysis_performed:bool,endpoints:Vec<EndpointResult<'a>>}
 fn analyze(path:PathBuf,independent:bool,limits:Limits,format:Format,out:&mut impl Write)->u8{
  let input=match fs::read_to_string(&path){Ok(v)=>v,Err(e)=>{let d=Diagnostic{code:"TCCLI_READ".into(),path:path.display().to_string(),message:e.to_string()};emit_failure(format,&[d],out);return 3}};
@@ -35,8 +35,8 @@ fn analyze(path:PathBuf,independent:bool,limits:Limits,format:Format,out:&mut im
   let dependence=independent.then_some(Dependence::Independent);
   let result=evaluate_endpoint(id,slo,&project.graph,&project.contracts,dependence,limits);
   let row=match result{
-   Ok((_pmf,b))=>{let verdict=if b.upper<=slo.max_miss_probability{"PASS"}else if b.lower>slo.max_miss_probability{"FAIL"}else{"INCONCLUSIVE"};if verdict=="FAIL"{status=status.max(1)}else if verdict=="INCONCLUSIVE"{status=status.max(2)}EndpointResult{endpoint:id.as_str(),verdict,lower:b.lower,upper:b.upper,budget:slo.max_miss_probability,assumptions:vec!["independent dependency executions"],diagnostics:Vec::new()}},
-   Err(e)=>{let unsupported=matches!(&e,tailcheck_analysis::AnalysisError::Unsupported(_));status=status.max(if unsupported{4}else{2});EndpointResult{endpoint:id.as_str(),verdict:if unsupported{"UNSUPPORTED"}else{"INCONCLUSIVE"},lower:0.0,upper:1.0,budget:slo.max_miss_probability,assumptions:if independent{vec!["independent dependency executions"]}else{Vec::new()},diagnostics:vec![format!("{e:?}")]}}
+   Ok((pmf,b))=>{let latency=pmf.latency_miss(slo.deadline_ms);let unsuccessful=pmf.unsuccessful();let verdict=if b.upper<=slo.max_miss_probability{"PASS"}else if b.lower>slo.max_miss_probability{"FAIL"}else{"INCONCLUSIVE"};if verdict=="FAIL"{status=status.max(1)}else if verdict=="INCONCLUSIVE"{status=status.max(2)}EndpointResult{endpoint:id.as_str(),verdict,lower:b.lower,upper:b.upper,budget:slo.max_miss_probability,latency_miss_lower:latency.lower,latency_miss_upper:latency.upper,unsuccessful_lower:unsuccessful.lower,unsuccessful_upper:unsuccessful.upper,assumptions:vec!["independent dependency executions"],diagnostics:Vec::new()}},
+   Err(e)=>{let unsupported=matches!(&e,tailcheck_analysis::AnalysisError::Unsupported(_));status=status.max(if unsupported{4}else{2});EndpointResult{endpoint:id.as_str(),verdict:if unsupported{"UNSUPPORTED"}else{"INCONCLUSIVE"},lower:0.0,upper:1.0,budget:slo.max_miss_probability,latency_miss_lower:0.0,latency_miss_upper:1.0,unsuccessful_lower:0.0,unsuccessful_upper:1.0,assumptions:if independent{vec!["independent dependency executions"]}else{Vec::new()},diagnostics:vec![format!("{e:?}")]}}
   };results.push(row);
  }
  let value=AnalysisOutput{schema_version:1,valid:true,analysis_performed:true,endpoints:results};
@@ -102,4 +102,27 @@ contract = "product"
  #[test]fn cli_help_parses(){let a=Args::try_parse_from(["tailcheck","--help"]);assert!(a.is_err());}
  #[test]fn init_refuses_existing_file(){let p=std::env::temp_dir().join(format!("tailcheck-existing-{}.toml",std::process::id()));fs::write(&p,"keep").unwrap();let code=execute(Args{format:Format::Text,command:Command::Init{path:p.clone(),force:false}},&mut Vec::new());assert_eq!(code,3);assert_eq!(fs::read_to_string(&p).unwrap(),"keep");let _=fs::remove_file(p);}
  #[test]fn init_configuration_is_valid(){let p=tailcheck_dsl::parse_str(STARTER);assert!(p.is_ok());}
+ #[test]fn analysis_json_is_explicit_and_missing_assumption_is_inconclusive(){
+  let path=std::env::temp_dir().join(format!("tailcheck-analyze-{}.toml",std::process::id()));
+  fs::write(&path,STARTER).unwrap();
+  let mut output=Vec::new();
+  let code=execute(Args{format:Format::Json,command:Command::Analyze{config:path.clone(),assume_independent:false,max_support:100_000,max_intermediate:100_000,max_operations:100_000,max_work:1_000_000}},&mut output);
+  assert_eq!(code,2);
+  let value:serde_json::Value=serde_json::from_slice(&output).unwrap();
+  assert_eq!(value["analysis_performed"],true);
+  assert_eq!(value["endpoints"][0]["verdict"],"INCONCLUSIVE");
+  assert!(value["endpoints"][0]["latency_miss_upper"].is_number());
+  let _=fs::remove_file(path);
+ }
+ #[test]fn analysis_runs_when_independence_is_explicit(){
+  let path=std::env::temp_dir().join(format!("tailcheck-analyze-explicit-{}.toml",std::process::id()));
+  fs::write(&path,STARTER).unwrap();
+  let mut output=Vec::new();
+  let code=execute(Args{format:Format::Json,command:Command::Analyze{config:path.clone(),assume_independent:true,max_support:100_000,max_intermediate:100_000,max_operations:100_000,max_work:1_000_000}},&mut output);
+  assert_eq!(code,0);
+  let value:serde_json::Value=serde_json::from_slice(&output).unwrap();
+  assert_eq!(value["analysis_performed"],true);
+  assert_eq!(value["endpoints"][0]["verdict"],"PASS");
+  let _=fs::remove_file(path);
+ }
 }
