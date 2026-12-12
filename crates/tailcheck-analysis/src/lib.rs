@@ -17,8 +17,8 @@ pub struct ProbabilityBounds { pub lower: f64, pub upper: f64 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum AnalysisError { Empty, InvalidProbability, InvalidMass(f64), SupportLimit { needed: usize, limit: usize }, WorkLimit, MissingIndependenceAssertion, Unsupported(String), MissingReference(String) }
 #[derive(Clone, Copy, Debug)]
-pub struct Limits { pub max_support: usize, pub max_work: usize }
-impl Default for Limits { fn default()->Self { Self { max_support: 100_000, max_work: 1_000_000 } } }
+pub struct Limits { pub max_support: usize, pub max_intermediate: usize, pub max_operations: usize, pub max_work: usize }
+impl Default for Limits { fn default()->Self { Self { max_support: 100_000, max_intermediate: 100_000, max_operations: 100_000, max_work: 1_000_000 } } }
 impl Pmf {
     pub fn new(masses: Vec<Mass>) -> Result<Self, AnalysisError> {
         if masses.is_empty() { return Err(AnalysisError::Empty); }
@@ -34,6 +34,7 @@ impl Pmf {
         let needed=self.masses.len().checked_mul(other.masses.len()).ok_or(AnalysisError::SupportLimit{needed:usize::MAX,limit:limits.max_support})?;
         if needed>limits.max_work { return Err(AnalysisError::WorkLimit); }
         if needed>limits.max_support { return Err(AnalysisError::SupportLimit{needed,limit:limits.max_support}); }
+        if needed>limits.max_intermediate { return Err(AnalysisError::SupportLimit{needed,limit:limits.max_intermediate}); }
         let mut merged=BTreeMap::<(u64,Outcome),f64>::new();
         for a in &self.masses { for b in &other.masses {
             if mode==Completion::Sequential && a.outcome!=Outcome::Success {
@@ -73,7 +74,8 @@ pub fn evaluate_endpoint(
 }
 
 fn evaluate_node(id:&NodeId, graph:&ExecutionGraph, contracts:&ContractSet, limits:Limits, depth:usize)->Result<Pmf,AnalysisError>{
-    if depth>128{return Err(AnalysisError::WorkLimit)}
+    if depth>128 || depth>limits.max_operations{return Err(AnalysisError::WorkLimit)}
+    if limits.max_operations==0{return Err(AnalysisError::WorkLimit)}
     let node=graph.nodes.get(id).ok_or_else(||AnalysisError::MissingReference(id.to_string()))?;
     match &node.operation {
         Operation::Call{contract}=>{
@@ -127,6 +129,7 @@ fn retry_pmf(body:Pmf,max_attempts:u32,backoff:u64,retryable:&[Outcome],deadline
                 let active=attempt+1<max_attempts && retryable.contains(&outcome);
                 next.push(State{duration,outcome,p:state.p*m.probability,active,initial:false});
                 if next.len()>limits.max_support{return Err(AnalysisError::SupportLimit{needed:next.len(),limit:limits.max_support})}
+                if next.len()>limits.max_intermediate{return Err(AnalysisError::SupportLimit{needed:next.len(),limit:limits.max_intermediate})}
                 if next.len()>limits.max_work{return Err(AnalysisError::WorkLimit)}
             }
         }
@@ -140,6 +143,8 @@ fn hedge_pmf(primary:&Pmf,backup:&Pmf,delay:u64,cancel:CancelPolicy,limits:Limit
     let needed=primary.masses.len().checked_mul(backup.masses.len()).ok_or(AnalysisError::WorkLimit)?;
     if needed>limits.max_work{return Err(AnalysisError::WorkLimit)}
     if needed>limits.max_support{return Err(AnalysisError::SupportLimit{needed,limit:limits.max_support})}
+    if needed>limits.max_intermediate{return Err(AnalysisError::SupportLimit{needed,limit:limits.max_intermediate})}
+    if needed>limits.max_intermediate{return Err(AnalysisError::SupportLimit{needed,limit:limits.max_intermediate})}
     let mut masses=Vec::with_capacity(needed);
     for a in &primary.masses {for b in &backup.masses {
         let backup_end=delay.checked_add(b.duration_ms).ok_or(AnalysisError::WorkLimit)?;
@@ -199,7 +204,7 @@ fn next_down(x:f64)->f64 { if x.is_nan()||x==f64::NEG_INFINITY{return x} if x==0
   assert!(par.masses.iter().any(|m|m.duration_ms==4));
  }
  #[test] fn refuses_implicit_independence(){let p=pmf(vec![Mass{duration_ms:1,outcome:Outcome::Success,probability:1.0}]);assert_eq!(p.compose(&p,Completion::Sequential,None,Limits::default()),Err(AnalysisError::MissingIndependenceAssertion));}
- #[test] fn mass_and_support_are_checked(){assert!(matches!(Pmf::new(vec![Mass{duration_ms:1,outcome:Outcome::Success,probability:0.8}]),Err(AnalysisError::InvalidMass(_))));let p=pmf(vec![Mass{duration_ms:1,outcome:Outcome::Success,probability:1.0}]);assert!(matches!(p.compose(&p,Completion::Sequential,Some(Dependence::Independent),Limits{max_support:0,max_work:4}),Err(AnalysisError::SupportLimit{..})));}
+ #[test] fn mass_and_support_are_checked(){assert!(matches!(Pmf::new(vec![Mass{duration_ms:1,outcome:Outcome::Success,probability:0.8}]),Err(AnalysisError::InvalidMass(_))));let p=pmf(vec![Mass{duration_ms:1,outcome:Outcome::Success,probability:1.0}]);assert!(matches!(p.compose(&p,Completion::Sequential,Some(Dependence::Independent),Limits{max_support:0,max_intermediate:10,max_operations:10,max_work:4}),Err(AnalysisError::SupportLimit{..})));}
  #[test] fn deadline_boundary_is_not_a_miss(){let p=pmf(vec![Mass{duration_ms:5,outcome:Outcome::Success,probability:1.0}]);assert!(p.deadline_miss(5).upper<1e-12);}
  #[test] fn count_distribution_is_mixed_across_each_count(){
   let child=pmf(vec![Mass{duration_ms:10,outcome:Outcome::Success,probability:1.0}]);
