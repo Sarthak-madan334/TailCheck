@@ -79,7 +79,7 @@ contract="product"
 
 #[cfg(test)]
 mod load_tests {
-    use tailcheck_dsl::{Limits, parse_str, parse_str_with_limits};
+    use tailcheck_dsl::parse_str;
     #[test]
     fn fan_out_load_must_fit_dependency_evidence_range() {
         let input = include_str!("../../../examples/valid/retries.toml")
