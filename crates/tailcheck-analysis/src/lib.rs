@@ -14,7 +14,7 @@ pub struct Mass { pub duration_ms: u64, pub outcome: Outcome, pub probability: f
 pub struct Pmf { pub masses: Vec<Mass> }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ProbabilityBounds { pub lower: f64, pub upper: f64 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum AnalysisError { Empty, InvalidProbability, InvalidMass(f64), SupportLimit { needed: usize, limit: usize }, WorkLimit, MissingIndependenceAssertion, Unsupported(String), MissingReference(String) }
 #[derive(Clone, Copy, Debug)]
 pub struct Limits { pub max_support: usize, pub max_work: usize }
