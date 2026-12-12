@@ -19,6 +19,38 @@ pub enum AnalysisError { Empty, InvalidProbability, InvalidMass(f64), SupportLim
 #[derive(Clone, Copy, Debug)]
 pub struct Limits { pub max_support: usize, pub max_intermediate: usize, pub max_operations: usize, pub max_work: usize }
 impl Default for Limits { fn default()->Self { Self { max_support: 100_000, max_intermediate: 100_000, max_operations: 100_000, max_work: 1_000_000 } } }
+#[derive(Default)]
+struct ExactProbabilitySum([u64;17]);
+impl ExactProbabilitySum{
+    fn add(&mut self,value:f64)->Option<()>{
+        if value==0.0{return Some(())}
+        let bits=value.to_bits();let exponent=((bits>>52)&0x7ff) as usize;let fraction=bits&((1u64<<52)-1);
+        let (significand,shift)=if exponent==0{(fraction,0)}else{(fraction|(1u64<<52),exponent-1)};
+        let index=shift/64;let offset=shift%64;
+        let chunk=(significand as u128)<<offset;
+        self.add_word(index,chunk as u64)?;
+        let high=(chunk>>64) as u64;
+        if high!=0{self.add_word(index+1,high)?}
+        Some(())
+    }
+    fn add_word(&mut self,mut index:usize,value:u64)->Option<()>{
+        let (sum,mut carry)=self.0.get(index)?.overflowing_add(value);
+        self.0[index]=sum;index+=1;
+        while carry{let slot=self.0.get_mut(index)?;let (sum,next)=slot.overflowing_add(1);*slot=sum;carry=next;index+=1;}
+        Some(())
+    }
+    fn is_one(&self)->bool{self.0[16]==(1u64<<50)&&self.0[..16].iter().all(|v|*v==0)}
+}
+fn add_bounds(a:ProbabilityBounds,b:ProbabilityBounds)->ProbabilityBounds{
+    ProbabilityBounds{lower:next_down(a.lower+b.lower).max(0.0),upper:next_up(a.upper+b.upper).min(1.0)}
+}
+fn mul_bounds(a:ProbabilityBounds,b:ProbabilityBounds)->ProbabilityBounds{
+    ProbabilityBounds{lower:next_down(a.lower*b.lower).max(0.0),upper:next_up(a.upper*b.upper).min(1.0)}
+}
+fn add_mass_bounds(map:&mut BTreeMap<(u64,Outcome),ProbabilityBounds>,key:(u64,Outcome),value:ProbabilityBounds){
+    let entry=map.entry(key).or_insert(ProbabilityBounds{lower:0.0,upper:0.0});
+    *entry=add_bounds(*entry,value);
+}
 impl Pmf {
     /// Validates a discrete PMF without normalizing it. Input f64 values are treated as
     /// exact binary rationals; their exact sum must equal one.
@@ -261,7 +293,7 @@ fn next_down(x:f64)->f64 { if x.is_nan()||x==f64::NEG_INFINITY{return x} if x==0
  }
  #[test] fn refuses_implicit_independence(){let p=pmf(vec![Mass{duration_ms:1,outcome:Outcome::Success,probability:1.0}]);assert_eq!(p.compose(&p,Completion::Sequential,None,Limits::default()),Err(AnalysisError::MissingIndependenceAssertion));}
  #[test] fn mass_and_support_are_checked(){assert!(matches!(Pmf::new(vec![Mass{duration_ms:1,outcome:Outcome::Success,probability:0.8}]),Err(AnalysisError::InvalidMass(_))));let p=pmf(vec![Mass{duration_ms:1,outcome:Outcome::Success,probability:1.0}]);assert!(matches!(p.compose(&p,Completion::Sequential,Some(Dependence::Independent),Limits{max_support:0,max_intermediate:10,max_operations:10,max_work:4}),Err(AnalysisError::SupportLimit{..})));}
- #[test] fn deadline_boundary_is_not_a_miss(){let p=pmf(vec![Mass{duration_ms:5,outcome:Outcome::Success,probability:1.0}]);assert!(p.estimated_deadline_miss(5).upper<1e-12);}
+ #[test] fn deadline_boundary_is_not_a_miss(){let p=pmf(vec![Mass{duration_ms:5,outcome:Outcome::Success,probability:1.0}]);assert!(p.deadline_miss(5).upper<1e-12);}
  #[test] fn count_distribution_is_mixed_across_each_count(){
   let child=pmf(vec![Mass{duration_ms:10,outcome:Outcome::Success,probability:1.0}]);
   let once=repeat_pmf(child.clone(),1,RepeatMode::Serial,Limits::default()).unwrap();
@@ -305,8 +337,8 @@ fn next_down(x:f64)->f64 { if x.is_nan()||x==f64::NEG_INFINITY{return x} if x==0
  }
  #[test] fn probability_bound_components_are_separate(){
   let p=pmf(vec![Mass{duration_ms:9,outcome:Outcome::Success,probability:0.4},Mass{duration_ms:2,outcome:Outcome::RetryableError,probability:0.6}]);
-  assert!(p.estimated_latency_miss(5).lower<=0.4&&p.estimated_latency_miss(5).upper>=0.4);
-  assert!(p.estimated_unsuccessful().lower<=0.6&&p.estimated_unsuccessful().upper>=0.6);
+  assert!(p.latency_miss(5).lower<=0.4&&p.estimated_latency_miss(5).upper>=0.4);
+  assert!(p.unsuccessful().lower<=0.6&&p.estimated_unsuccessful().upper>=0.6);
  }
  #[test] fn deterministic_small_parallel_cases_are_sound(){
   for t1 in 0..4u64 { for t2 in 0..4u64 {
