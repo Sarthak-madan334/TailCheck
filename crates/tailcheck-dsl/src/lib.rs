@@ -119,7 +119,7 @@ fn add_counts(target:&mut BTreeMap<DependencyId,f64>,source:BTreeMap<DependencyI
 fn lower_op(raw:RawOperation,endpoint:&EndpointId,path:&str,count:&mut usize,limits:Limits,nodes:&mut BTreeMap<NodeId,Node>,edges:&mut Vec<GraphEdge>,uses:&mut Vec<DependencyUse>,errors:&mut Vec<Diagnostic>)->Option<NodeId>{
  *count+=1;if *count>limits.max_nodes{return None}
  let node_id=match NodeId::new(path.to_string()){Ok(v)=>v,Err(e)=>{errors.push(diag("TCDSL_ID",path,e.to_string()));return None}};
- let mut child=|raw:Box<RawOperation>,suffix:&str,kind:EdgeKind,ordinal:u32|->Option<NodeId>{let child_path=format!("{path}.{suffix}");let id=lower_op(*raw,endpoint,&child_path,count,limits,nodes,edges,uses,errors)?;edges.push(GraphEdge{from:node_id.clone(),to:id.clone(),kind,ordinal});Some(id)};
+ let mut child=|raw:Box<RawOperation>,suffix:&str,kind:EdgeKind,ordinal:u32|->Option<NodeId>{let child_path=format!("{path}.{suffix}");let mut child_errors=Vec::new();let id=lower_op(*raw,endpoint,&child_path,count,limits,nodes,edges,uses,&mut child_errors);errors.extend(child_errors);let id=id?;edges.push(GraphEdge{from:node_id.clone(),to:id.clone(),kind,ordinal});Some(id)};
  let fail=|msg:String,errors:&mut Vec<Diagnostic>|{errors.push(diag(if raw.kind=="unknown"{"TCDSL_UNSUPPORTED"}else{"TCDSL_SEMANTIC"},path,msg));};
  let op=match raw.kind.as_str(){
   "call"=>{let Some(name)=raw.contract else{fail("call requires contract".into(),errors);return None};let id=match DependencyId::new(name.clone()){Ok(v)=>v,Err(e)=>{fail(e.to_string(),errors);return None}};uses.push(DependencyUse{node:node_id.clone(),dependency:id.clone()});Operation::Call{contract:id}},
