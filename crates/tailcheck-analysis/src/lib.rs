@@ -185,7 +185,8 @@ fn next_down(x:f64)->f64 { if x.is_nan()||x==f64::NEG_INFINITY{return x} if x==0
   let b=pmf(vec![Mass{duration_ms:3,outcome:Outcome::Success,probability:1.0}]);
   let seq=a.compose(&b,Completion::Sequential,Some(Dependence::Independent),Limits::default()).unwrap();
   assert!(seq.masses.iter().any(|m|m.duration_ms==7&&m.outcome==Outcome::Success));
-  assert!(seq.masses.iter().any(|m|m.duration_ms==11&&m.outcome==Outcome::RetryableError));
+  // A sequential flow stops after an unsuccessful child; later children do not run.
+  assert!(seq.masses.iter().any(|m|m.duration_ms==8&&m.outcome==Outcome::RetryableError));
   let par=a.compose(&b,Completion::ParallelAll,Some(Dependence::Independent),Limits::default()).unwrap();
   assert!(par.masses.iter().any(|m|m.duration_ms==4));
  }
@@ -232,3 +233,4 @@ fn next_down(x:f64)->f64 { if x.is_nan()||x==f64::NEG_INFINITY{return x} if x==0
   assert!(bound.lower<=exact&&exact<=bound.upper);
  }
 }
+
