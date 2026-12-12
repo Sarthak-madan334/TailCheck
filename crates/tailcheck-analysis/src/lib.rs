@@ -234,25 +234,17 @@ fn hedge_pmf(primary:&Pmf,backup:&Pmf,delay:u64,cancel:CancelPolicy,limits:Limit
     if needed>limits.max_work{return Err(AnalysisError::WorkLimit)}
     if needed>limits.max_support{return Err(AnalysisError::SupportLimit{needed,limit:limits.max_support})}
     if needed>limits.max_intermediate{return Err(AnalysisError::SupportLimit{needed,limit:limits.max_intermediate})}
-    if needed>limits.max_intermediate{return Err(AnalysisError::SupportLimit{needed,limit:limits.max_intermediate})}
-    let mut masses=Vec::with_capacity(needed);
-    for a in &primary.masses {for b in &backup.masses {
+    let mut merged=BTreeMap::new();
+    for (i,a) in primary.masses.iter().enumerate(){for (j,b) in backup.masses.iter().enumerate(){
         let backup_end=delay.checked_add(b.duration_ms).ok_or(AnalysisError::WorkLimit)?;
-        // A failed attempt does not win a hedge while another attempt is active.
-        // Return at the earliest success; if every attempt fails, wait for both.
-        let chosen=if a.outcome==Outcome::Success && b.outcome==Outcome::Success {
-            if a.duration_ms<=backup_end { Mass{duration_ms:a.duration_ms,outcome:Outcome::Success,probability:a.probability*b.probability} }
-            else { Mass{duration_ms:backup_end,outcome:Outcome::Success,probability:a.probability*b.probability} }
-        } else if a.outcome==Outcome::Success {
-            Mass{duration_ms:a.duration_ms,outcome:Outcome::Success,probability:a.probability*b.probability}
-        } else if b.outcome==Outcome::Success {
-            Mass{duration_ms:backup_end,outcome:Outcome::Success,probability:a.probability*b.probability}
-        } else {
-            Mass{duration_ms:a.duration_ms.max(backup_end),outcome:combine_outcome(a.outcome,b.outcome),probability:a.probability*b.probability}
-        };
-        masses.push(chosen);
+        let (duration,outcome)=if a.outcome==Outcome::Success&&b.outcome==Outcome::Success{
+            if a.duration_ms<=backup_end{(a.duration_ms,Outcome::Success)}else{(backup_end,Outcome::Success)}
+        }else if a.outcome==Outcome::Success{(a.duration_ms,Outcome::Success)}
+        else if b.outcome==Outcome::Success{(backup_end,Outcome::Success)}
+        else{(a.duration_ms.max(backup_end),combine_outcome(a.outcome,b.outcome))};
+        add_mass_bounds(&mut merged,(duration,outcome),mul_bounds(primary.probability_bounds[i],backup.probability_bounds[j]));
     }}
-    Pmf::new(masses)
+    Pmf::from_bounds(merged)
 }
 
 #[allow(clippy::too_many_arguments)]
