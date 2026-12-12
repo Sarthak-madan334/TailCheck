@@ -203,26 +203,29 @@ fn evaluate_node(id:&NodeId, graph:&ExecutionGraph, contracts:&ContractSet, limi
 fn retry_pmf(body:Pmf,max_attempts:u32,backoff:u64,retryable:&[Outcome],deadline:Option<u64>,limits:Limits)->Result<Pmf,AnalysisError>{
     if max_attempts==0{return Err(AnalysisError::Unsupported("retry attempt count must be positive".into()))}
     if max_attempts as usize>limits.max_work{return Err(AnalysisError::WorkLimit)}
-    #[derive(Clone,Copy)]struct State{duration:u64,outcome:Outcome,p:f64,active:bool,initial:bool}
-    let mut states=vec![State{duration:0,outcome:Outcome::Success,p:1.0,active:true,initial:true}];
+    #[derive(Clone,Copy)]struct State{duration:u64,outcome:Outcome,p:ProbabilityBounds,active:bool,initial:bool}
+    let mut states=vec![State{duration:0,outcome:Outcome::Success,p:ProbabilityBounds{lower:1.0,upper:1.0},active:true,initial:true}];
     for attempt in 0..max_attempts {
         let mut next=Vec::new();
         for state in states {
-            if !state.active {next.push(state);continue}
+            if !state.active{next.push(state);continue}
+            let needed=next.len().checked_add(body.masses.len()).ok_or(AnalysisError::WorkLimit)?;
+            if needed>limits.max_support{return Err(AnalysisError::SupportLimit{needed,limit:limits.max_support})}
+            if needed>limits.max_intermediate{return Err(AnalysisError::SupportLimit{needed,limit:limits.max_intermediate})}
+            if needed>limits.max_work{return Err(AnalysisError::WorkLimit)}
             let pause=if state.initial{0}else{backoff};
-            for m in &body.masses {
+            for (i,m) in body.masses.iter().enumerate(){
                 let elapsed=state.duration.checked_add(pause).and_then(|x|x.checked_add(m.duration_ms)).ok_or(AnalysisError::WorkLimit)?;
-                let (duration,outcome)=if deadline.is_some_and(|d|elapsed>d){(deadline.unwrap_or(0),Outcome::Timeout)}else{(elapsed,m.outcome)};
-                let active=attempt+1<max_attempts && retryable.contains(&outcome);
-                next.push(State{duration,outcome,p:state.p*m.probability,active,initial:false});
-                if next.len()>limits.max_support{return Err(AnalysisError::SupportLimit{needed:next.len(),limit:limits.max_support})}
-                if next.len()>limits.max_intermediate{return Err(AnalysisError::SupportLimit{needed:next.len(),limit:limits.max_intermediate})}
-                if next.len()>limits.max_work{return Err(AnalysisError::WorkLimit)}
+                let(duration,outcome)=if deadline.is_some_and(|d|elapsed>d){(deadline.unwrap_or(0),Outcome::Timeout)}else{(elapsed,m.outcome)};
+                let active=attempt+1<max_attempts&&retryable.contains(&outcome);
+                next.push(State{duration,outcome,p:mul_bounds(state.p,body.probability_bounds[i]),active,initial:false});
             }
         }
         states=next;
     }
-    Pmf::new(states.into_iter().map(|s|Mass{duration_ms:s.duration,outcome:s.outcome,probability:s.p}).collect())
+    let mut merged=BTreeMap::new();
+    for state in states{add_mass_bounds(&mut merged,(state.duration,state.outcome),state.p);}
+    Pmf::from_bounds(merged)
 }
 
 fn hedge_pmf(primary:&Pmf,backup:&Pmf,delay:u64,cancel:CancelPolicy,limits:Limits)->Result<Pmf,AnalysisError>{
