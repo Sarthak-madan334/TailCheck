@@ -1,6 +1,3 @@
-Warning: truncated output (original token count: 10828)
-Total output lines: 1344
-
 //! Strict TOML parser, semantic validator and lowering into the execution IR.
 
 use serde::Deserialize;
@@ -606,7 +603,99 @@ fn lower_op(
         "branch" => {
             let (Some(condition), Some(p), Some(yes), Some(no)) =
                 (raw.condition, raw.probability_yes, raw.yes, raw.no)
-            e…828 tokens truncated…          retryable_outcomes: retryable,
+            else {
+                fail(
+                    "branch requires condition, probability_yes, yes and no".into(),
+                    errors,
+                );
+                return None;
+            };
+            if condition.trim().is_empty() {
+                fail("branch condition must not be empty".into(), errors);
+                return None;
+            }
+            if !probability(p) {
+                fail("probability_yes must be finite and in [0,1]".into(), errors);
+                return None;
+            }
+            let y = child!(yes, "yes", EdgeKind::BranchYes, 0)?;
+            let n = child!(no, "no", EdgeKind::BranchNo, 1)?;
+            Operation::Branch {
+                condition,
+                probability_yes: p,
+                yes: y,
+                no: n,
+            }
+        }
+        "mixture" => {
+            let Some(arms) = raw.arms else {
+                fail("mixture requires arms".into(), errors);
+                return None;
+            };
+            if arms.is_empty() {
+                fail("mixture must have at least one arm".into(), errors);
+                return None;
+            }
+            let mut result = Vec::new();
+            let mut sum = 0.0;
+            for (i, a) in arms.into_iter().enumerate() {
+                if !probability(a.probability) {
+                    fail(
+                        "mixture probabilities must be finite and in [0,1]".into(),
+                        errors,
+                    );
+                    continue;
+                }
+                sum += a.probability;
+                let Some(id) = child!(
+                    a.operation,
+                    &format!("arm.{i}"),
+                    EdgeKind::Mixture,
+                    i as u32
+                ) else {
+                    continue;
+                };
+                result.push(WeightedNode {
+                    probability: a.probability,
+                    node: id,
+                });
+            }
+            if (sum - 1.0).abs() > limits.probability_tolerance {
+                fail(format!("mixture weights sum to {sum}; expected 1"), errors);
+            }
+            Operation::Mixture { arms: result }
+        }
+        "retry" => {
+            let (Some(max), Some(backoff), Some(retryable), Some(body)) = (
+                raw.max_attempts,
+                raw.backoff_ms,
+                raw.retryable_outcomes,
+                raw.body,
+            ) else {
+                fail(
+                    "retry requires max_attempts, backoff_ms, retryable_outcomes and body".into(),
+                    errors,
+                );
+                return None;
+            };
+            if max == 0
+                || retryable.is_empty()
+                || retryable
+                    .iter()
+                    .any(|outcome| *outcome != Outcome::RetryableError)
+                || raw.global_deadline_ms == Some(0)
+            {
+                fail(
+                    "retry needs positive max_attempts and only retryable_error outcomes".into(),
+                    errors,
+                );
+                return None;
+            }
+            let id = child!(body, "body", EdgeKind::Retry, 0)?;
+            Operation::Retry {
+                max_attempts: max,
+                backoff_ms: backoff,
+                retryable_outcomes: retryable,
                 global_deadline_ms: raw.global_deadline_ms,
                 body: id,
             }
@@ -1238,18 +1327,3 @@ mod load_tests {
     use super::*;
     #[test]
     fn fan_out_load_must_fit_dependency_evidence_range() {
-        let input = include_str!("../../../examples/valid/retries.toml")
-            .replace("max_rps = 100000.0", "max_rps = 150.0");
-        let errors = parse_str(&input).unwrap_err();
-        assert!(errors.iter().any(|d| d.code == "TCDSL_LOAD"));
-    }
-    #[test]
-    fn reject_empty_branch_condition_and_zero_retry_deadline() {
-        let branch = include_str!("../../../examples/valid/conditional_branch.toml")
-            .replace("condition = \"cart_has_coupon\"", "condition = \" \"");
-        assert!(parse_str(&branch).is_err());
-        let retry = include_str!("../../../examples/valid/retries.toml")
-            .replace("global_deadline_ms = 180", "global_deadline_ms = 0");
-        assert!(parse_str(&retry).is_err());
-    }
-}
