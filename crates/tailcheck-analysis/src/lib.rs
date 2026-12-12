@@ -315,6 +315,39 @@ fn next_down(x:f64)->f64 { if x.is_nan()||x==f64::NEG_INFINITY{return x} if x==0
   assert_eq!(result.masses[0].duration_ms,5);
   assert_eq!(result.masses[0].outcome,Outcome::RetryableError);
  }
+ #[test] fn endpoint_refuses_multiple_branch_factors_without_joint_model(){
+  use std::collections::BTreeMap;
+  use tailcheck_ir::{Node,WorkloadId};
+  let ids=["root","inner","left","right","other"].map(|v|NodeId::new(v).unwrap());
+  let root=ids[0].clone();let inner=ids[1].clone();let yes=ids[2].clone();let no=ids[3].clone();let other=ids[4].clone();
+  let nodes=BTreeMap::from([
+   (root.clone(),tailcheck_ir::Node{id:root.clone(),source:None,operation:Operation::Branch{condition:"region".into(),probability_yes:0.5,yes:inner.clone(),no:other.clone()}}),
+   (inner.clone(),tailcheck_ir::Node{id:inner.clone(),source:None,operation:Operation::Branch{condition:"plan".into(),probability_yes:0.5,yes:yes.clone(),no:no.clone()}}),
+   (yes.clone(),tailcheck_ir::Node{id:yes.clone(),source:None,operation:Operation::Unknown{reason:"leaf".into()}}),
+   (no.clone(),tailcheck_ir::Node{id:no.clone(),source:None,operation:Operation::Unknown{reason:"leaf".into()}}),
+   (other.clone(),tailcheck_ir::Node{id:other.clone(),source:None,operation:Operation::Unknown{reason:"leaf".into()}}),
+  ]);
+  let endpoint_id=EndpointId::new("ep").unwrap();let workload=WorkloadId::new("w").unwrap();
+  let graph=ExecutionGraph{roots:BTreeMap::from([(endpoint_id.clone(),root)]),nodes,edges:vec![],dependency_uses:vec![]};
+  let contracts=ContractSet{workloads:BTreeMap::new(),resource_groups:BTreeMap::new(),dependencies:BTreeMap::new(),endpoints:BTreeMap::new()};
+  let slo=EndpointSlo{workload,deadline_ms:10,max_miss_probability:0.1};
+  assert!(matches!(evaluate_endpoint(&endpoint_id,&slo,&graph,&contracts,Some(Dependence::Independent),Limits::default()),Err(AnalysisError::Unsupported(_))));
+ }
+ #[test] fn retry_deadline_includes_backoff_and_final_attempt(){
+  let body=pmf(vec![Mass{duration_ms:4,outcome:Outcome::RetryableError,probability:1.0}]);
+  let result=retry_pmf(body,2,2,&[Outcome::RetryableError],Some(5),Limits::default()).unwrap();
+  assert_eq!(result.masses[0].duration_ms,5);
+  assert_eq!(result.masses[0].outcome,Outcome::Timeout);
+ }
+ #[test] fn deterministic_pmf_invariants_hold_over_grid(){
+  for p in [0.0,0.25,0.5,0.75,1.0] { for t1 in 0..4u64 { for t2 in 0..4u64 {
+   let distribution=pmf(vec![Mass{duration_ms:t1,outcome:Outcome::Success,probability:p},Mass{duration_ms:t2,outcome:Outcome::TerminalError,probability:1.0-p}]);
+   let total: f64=distribution.masses.iter().map(|m|m.probability).sum();
+   assert!((total-1.0).abs()<1e-12);
+   let mut previous=0.0;
+   for deadline in 0..5u64 {let current: f64=distribution.masses.iter().filter(|m|m.duration_ms<=deadline).map(|m|m.probability).sum();assert!(current>=previous);previous=current;}
+  }}}
+ }
  #[test] fn independent_enumeration_is_an_oracle_for_two_call_sequence(){
   let left=pmf(vec![Mass{duration_ms:4,outcome:Outcome::Success,probability:0.8},Mass{duration_ms:9,outcome:Outcome::Success,probability:0.2}]);
   let right=pmf(vec![Mass{duration_ms:3,outcome:Outcome::Success,probability:0.5},Mass{duration_ms:8,outcome:Outcome::TerminalError,probability:0.5}]);
