@@ -24,3 +24,8 @@ A new call, retry, or hedge can change downstream offered load. TailCheck estima
 ## Evidence quality
 
 Sample count alone does not prove tail accuracy. Window length, traffic representativeness, deployment identity, instrumentation bias, expiry, and uncertainty matter. M1 records several of these fields but does not judge freshness or statistical confidence.
+
+
+## M2 use of contract distributions
+
+M2 reads each contract as a finite joint mass over duration and outcome. A slow success is a latency miss only when it exceeds the endpoint deadline; a fast unsuccessful result is an outcome failure even when its duration meets the deadline. The endpoint miss event is the union of those cases. Load matching remains a precondition from the contract metadata and is not a queueing model. Probability composition requires the explicit independent-execution assertion. The current floating-point engine does not certify probability bounds, so the public endpoint result stays `[0, 1]` / `INCONCLUSIVE` until proof-grade arithmetic is available.
