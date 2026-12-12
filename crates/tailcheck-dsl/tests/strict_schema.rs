@@ -9,7 +9,7 @@ fn accepts_a_valid_version_one_document() {
 
 #[test]
 fn rejects_missing_and_unsupported_schema_versions() {
-    let missing = VALID.replacen("schema_version = 1\n", "", 1);
+    let missing = VALID.replacen("schema_version = 1", "", 1);
     assert!(parse_str(&missing).is_err());
 
     let unsupported = VALID.replacen("schema_version = 1", "schema_version = 2", 1);
