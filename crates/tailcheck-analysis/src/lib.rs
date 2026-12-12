@@ -258,9 +258,25 @@ fn repeat_pmf(child:Pmf,count:u32,mode:RepeatMode,limits:Limits)->Result<Pmf,Ana
     for _ in 0..count{current=current.compose(&child,completion,Some(Dependence::Independent),limits)?;}Ok(current)
 }
 fn mix_pmfs(arms:Vec<(f64,Pmf)>,limits:Limits)->Result<Pmf,AnalysisError>{
-    if arms.is_empty(){return Err(AnalysisError::Empty)}let mut sum=0.0;let mut masses=Vec::new();
-    for(weight,pmf)in arms{if !weight.is_finite()||!(0.0..=1.0).contains(&weight){return Err(AnalysisError::InvalidProbability)}sum+=weight;let needed=masses.len().checked_add(pmf.masses.len()).ok_or(AnalysisError::WorkLimit)?;if needed>limits.max_support{return Err(AnalysisError::SupportLimit{needed,limit:limits.max_support})}if needed>limits.max_intermediate{return Err(AnalysisError::SupportLimit{needed,limit:limits.max_intermediate})}if needed>limits.max_work{return Err(AnalysisError::WorkLimit)}for m in pmf.masses{masses.push(Mass{probability:m.probability*weight,..m});}}
-    if (sum-1.0).abs()>1e-12{return Err(AnalysisError::InvalidMass(sum))}Pmf::new(masses)
+    if arms.is_empty(){return Err(AnalysisError::Empty)}
+    let mut exact=ExactProbabilitySum::default();let mut diagnostic_total=0.0;
+    for(weight,_) in &arms{
+        if !weight.is_finite()||!(0.0..=1.0).contains(weight){return Err(AnalysisError::InvalidProbability)}
+        exact.add(*weight).ok_or(AnalysisError::InvalidProbability)?;diagnostic_total+=*weight;
+    }
+    if !exact.is_one(){return Err(AnalysisError::InvalidMass(diagnostic_total))}
+    let mut merged=BTreeMap::new();let mut support=0usize;
+    for(weight,pmf)in arms{
+        if pmf.masses.len()>limits.max_work{return Err(AnalysisError::WorkLimit)}
+        support=support.checked_add(pmf.masses.len()).ok_or(AnalysisError::WorkLimit)?;
+        if support>limits.max_support{return Err(AnalysisError::SupportLimit{needed:support,limit:limits.max_support})}
+        if support>limits.max_intermediate{return Err(AnalysisError::SupportLimit{needed:support,limit:limits.max_intermediate})}
+        if support>limits.max_work{return Err(AnalysisError::WorkLimit)}
+        if weight==0.0{continue}
+        let factor=ProbabilityBounds{lower:weight,upper:weight};
+        for(i,mass)in pmf.masses.iter().enumerate(){add_mass_bounds(&mut merged,(mass.duration_ms,mass.outcome),mul_bounds(pmf.probability_bounds[i],factor));}
+    }
+    Pmf::from_bounds(merged)
 }
 fn combine_outcome(a:Outcome,b:Outcome)->Outcome {
     use Outcome::*;
