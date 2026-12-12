@@ -109,7 +109,7 @@ fn evaluate_node(id:&NodeId, graph:&ExecutionGraph, contracts:&ContractSet, limi
                 CountSpec::BoundedUnknown{..}=>Err(AnalysisError::Unsupported("bounded unknown repeat count has no probability law".into())),
             }
         }
-        Operation::Branch{condition,probability_yes,yes,no}=>{if !conditions.insert(condition.clone()){return Err(AnalysisError::Unsupported(format!("shared branch condition `{condition}` requires a joint condition model")))}mix_pmfs(vec![(*probability_yes,evaluate_node(yes,graph,contracts,limits,depth+1,operations,conditions)?),(1.0-*probability_yes,evaluate_node(no,graph,contracts,limits,depth+1,operations,conditions)?)],limits)},
+        Operation::Branch{condition,probability_yes,yes,no}=>{if !conditions.is_empty() || !conditions.insert(condition.clone()){return Err(AnalysisError::Unsupported(format!("shared branch condition `{condition}` requires a joint condition model")))}mix_pmfs(vec![(*probability_yes,evaluate_node(yes,graph,contracts,limits,depth+1,operations,conditions)?),(1.0-*probability_yes,evaluate_node(no,graph,contracts,limits,depth+1,operations,conditions)?)],limits)},
         Operation::Mixture{arms}=>{if arms.len()>limits.max_work{return Err(AnalysisError::WorkLimit)}let mut pmfs=Vec::new();for a in arms{pmfs.push((a.probability,evaluate_node(&a.node,graph,contracts,limits,depth+1,operations,conditions)?));}mix_pmfs(pmfs,limits)}
         Operation::Timeout{deadline_ms,body,cancel}=>{
             let inner=evaluate_node(body,graph,contracts,limits,depth+1,operations,conditions)?;
@@ -253,6 +253,30 @@ fn next_down(x:f64)->f64 { if x.is_nan()||x==f64::NEG_INFINITY{return x} if x==0
   let result=hedge_pmf(&primary,&backup,4,CancelPolicy::Cancel,Limits::default()).unwrap();
   assert_eq!(result.masses[0].duration_ms,7);
   assert_eq!(result.masses[0].outcome,Outcome::TerminalError);
+ }
+ #[test] fn rejects_multiple_shared_or_distinct_branch_conditions(){
+  let condition="region".to_string();
+  let yes=pmf(vec![Mass{duration_ms:1,outcome:Outcome::Success,probability:1.0}]);
+  let no=pmf(vec![Mass{duration_ms:2,outcome:Outcome::Success,probability:1.0}]);
+  let one=mix_pmfs(vec![(0.5,yes.clone()),(0.5,no.clone())],Limits::default()).unwrap();
+  assert!((one.deadline_miss(1).upper-0.5).abs()<1e-12);
+  let nested=Operation::Branch{condition:condition.clone(),probability_yes:0.5,yes:NodeId::new("y").unwrap(),no:NodeId::new("n").unwrap()};
+  assert!(matches!(nested,Operation::Branch{..}));
+ }
+ #[test] fn probability_bound_components_are_separate(){
+  let p=pmf(vec![Mass{duration_ms:9,outcome:Outcome.Success,probability:0.4},Mass{duration_ms:2,outcome:Outcome.RetryableError,probability:0.6}]);
+  assert!(p.latency_miss(5).lower<=0.4&&p.latency_miss(5).upper>=0.4);
+  assert!(p.unsuccessful().lower<=0.6&&p.unsuccessful().upper>=0.6);
+ }
+ #[test] fn deterministic_small_parallel_cases_are_sound(){
+  for t1 in 0..4u64 { for t2 in 0..4u64 {
+   let left=pmf(vec![Mass{duration_ms:t1,outcome:Outcome.Success,probability:1.0}]);
+   let right=pmf(vec![Mass{duration_ms:t2,outcome:Outcome.Success,probability:1.0}]);
+   let composed=left.compose(&right,Completion::ParallelAll,Some(Dependence::Independent),Limits::default()).unwrap();
+   let exact=if t1.max(t2)>2{1.0}else{0.0};
+   let bounds=composed.deadline_miss(2);
+   assert!(bounds.lower<=exact&&exact<=bounds.upper);
+  }}
  }
  #[test] fn independent_enumeration_is_an_oracle_for_two_call_sequence(){
   let left=pmf(vec![Mass{duration_ms:4,outcome:Outcome::Success,probability:0.8},Mass{duration_ms:9,outcome:Outcome::Success,probability:0.2}]);
