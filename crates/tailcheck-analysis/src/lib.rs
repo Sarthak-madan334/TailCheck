@@ -1,5 +1,5 @@
 //! Outcome-aware finite PMF composition. Composition requires an explicit independence assertion.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use tailcheck_ir::{CancelPolicy, CountSpec, EndpointId, ExecutionGraph, NodeId, Operation, Outcome, RepeatMode};
 use tailcheck_contracts::{ContractSet, EndpointSlo};
@@ -81,12 +81,13 @@ pub fn evaluate_endpoint(
     if dependence != Some(Dependence::Independent) { return Err(AnalysisError::MissingIndependenceAssertion); }
     let root = graph.roots.get(endpoint_id).ok_or_else(|| AnalysisError::MissingReference(format!("endpoint {endpoint_id}")))?;
     let mut operations = 0usize;
-    let pmf = evaluate_node(root, graph, contracts, limits, 0, &mut operations)?;
+    let mut conditions = BTreeSet::new();
+    let pmf = evaluate_node(root, graph, contracts, limits, 0, &mut operations, &mut conditions)?;
     let bounds = pmf.deadline_miss(endpoint.deadline_ms);
     Ok((pmf, bounds))
 }
 
-fn evaluate_node(id:&NodeId, graph:&ExecutionGraph, contracts:&ContractSet, limits:Limits, depth:usize, operations:&mut usize)->Result<Pmf,AnalysisError>{
+fn evaluate_node(id:&NodeId, graph:&ExecutionGraph, contracts:&ContractSet, limits:Limits, depth:usize, operations:&mut usize, conditions:&mut BTreeSet<String>)->Result<Pmf,AnalysisError>{
     *operations=operations.checked_add(1).ok_or(AnalysisError::WorkLimit)?;
     if depth>128 || *operations>limits.max_operations{return Err(AnalysisError::WorkLimit)}
     let node=graph.nodes.get(id).ok_or_else(||AnalysisError::MissingReference(id.to_string()))?;
@@ -95,32 +96,33 @@ fn evaluate_node(id:&NodeId, graph:&ExecutionGraph, contracts:&ContractSet, limi
             let d=contracts.dependencies.get(contract).ok_or_else(||AnalysisError::MissingReference(contract.to_string()))?;
             Pmf::new(d.outcomes.iter().map(|o|Mass{duration_ms:o.0,outcome:o.2,probability:o.1}).collect())
         }
-        Operation::Sequential{children}=>fold_children(children,graph,contracts,limits,depth,Completion::Sequential,operations),
-        Operation::ParallelAll{children}=>fold_children(children,graph,contracts,limits,depth,Completion::ParallelAll,operations),
+        Operation::Sequential{children}=>fold_children(children,graph,contracts,limits,depth,Completion::Sequential,operations,conditions),
+        Operation::ParallelAll{children}=>fold_children(children,graph,contracts,limits,depth,Completion::ParallelAll,operations,conditions),
         Operation::Repeat{count,mode,body}=>{
-            let child=evaluate_node(body,graph,contracts,limits,depth+1,operations)?;
+            let child=evaluate_node(body,graph,contracts,limits,depth+1,operations,conditions)?;
             match count {
-                CountSpec::Fixed{value}=>repeat_pmf(child,*value,*mode,limits),
+                CountSpec::Fixed{value}=>{if *value as usize>limits.max_work{return Err(AnalysisError::WorkLimit)}repeat_pmf(child,*value,*mode,limits)},
                 CountSpec::Distribution{points}=>{
+                    if points.len()>limits.max_work{return Err(AnalysisError::WorkLimit)}
                     let mut arms=Vec::new();for p in points {arms.push((p.probability,repeat_pmf(child.clone(),p.count,*mode,limits)?));} mix_pmfs(arms,limits)
                 }
                 CountSpec::BoundedUnknown{..}=>Err(AnalysisError::Unsupported("bounded unknown repeat count has no probability law".into())),
             }
         }
-        Operation::Branch{probability_yes,yes,no,..}=>mix_pmfs(vec![(*probability_yes,evaluate_node(yes,graph,contracts,limits,depth+1,operations)?),(1.0-*probability_yes,evaluate_node(no,graph,contracts,limits,depth+1,operations)?)],limits),
-        Operation::Mixture{arms}=>{let mut pmfs=Vec::new();for a in arms{pmfs.push((a.probability,evaluate_node(&a.node,graph,contracts,limits,depth+1,operations)?));}mix_pmfs(pmfs,limits)}
+        Operation::Branch{condition,probability_yes,yes,no}=>{if !conditions.insert(condition.clone()){return Err(AnalysisError::Unsupported(format!("shared branch condition `{condition}` requires a joint condition model")))}mix_pmfs(vec![(*probability_yes,evaluate_node(yes,graph,contracts,limits,depth+1,operations,conditions)?),(1.0-*probability_yes,evaluate_node(no,graph,contracts,limits,depth+1,operations,conditions)?)],limits)},
+        Operation::Mixture{arms}=>{if arms.len()>limits.max_work{return Err(AnalysisError::WorkLimit)}let mut pmfs=Vec::new();for a in arms{pmfs.push((a.probability,evaluate_node(&a.node,graph,contracts,limits,depth+1,operations,conditions)?));}mix_pmfs(pmfs,limits)}
         Operation::Timeout{deadline_ms,body,cancel}=>{
-            let inner=evaluate_node(body,graph,contracts,limits,depth+1,operations)?;
+            let inner=evaluate_node(body,graph,contracts,limits,depth+1,operations,conditions)?;
             if *cancel==CancelPolicy::Continue{return Err(AnalysisError::Unsupported("timeout with continuing work has unmodeled downstream effects".into()))}
             Pmf::new(inner.masses.into_iter().map(|m|if m.duration_ms>*deadline_ms{Mass{duration_ms:*deadline_ms,outcome:Outcome::Timeout,probability:m.probability}}else{m}).collect())
         }
         Operation::Retry{max_attempts,backoff_ms,retryable_outcomes,global_deadline_ms,body}=>{
-            let inner=evaluate_node(body,graph,contracts,limits,depth+1,operations)?;
+            let inner=evaluate_node(body,graph,contracts,limits,depth+1,operations,conditions)?;
             retry_pmf(inner,*max_attempts,*backoff_ms,retryable_outcomes,*global_deadline_ms,limits)
         }
         Operation::Hedge{delay_ms,primary,backup,cancel}=>{
-            let a=evaluate_node(primary,graph,contracts,limits,depth+1,operations)?;
-            let b=evaluate_node(backup,graph,contracts,limits,depth+1,operations)?;
+            let a=evaluate_node(primary,graph,contracts,limits,depth+1,operations,conditions)?;
+            let b=evaluate_node(backup,graph,contracts,limits,depth+1,operations,conditions)?;
             hedge_pmf(&a,&b,*delay_ms,*cancel,limits)
         }
         Operation::Unknown{reason}=>Err(AnalysisError::Unsupported(reason.clone())),
@@ -129,6 +131,7 @@ fn evaluate_node(id:&NodeId, graph:&ExecutionGraph, contracts:&ContractSet, limi
 
 fn retry_pmf(body:Pmf,max_attempts:u32,backoff:u64,retryable:&[Outcome],deadline:Option<u64>,limits:Limits)->Result<Pmf,AnalysisError>{
     if max_attempts==0{return Err(AnalysisError::Unsupported("retry attempt count must be positive".into()))}
+    if max_attempts as usize>limits.max_work{return Err(AnalysisError::WorkLimit)}
     #[derive(Clone,Copy)]struct State{duration:u64,outcome:Outcome,p:f64,active:bool,initial:bool}
     let mut states=vec![State{duration:0,outcome:Outcome::Success,p:1.0,active:true,initial:true}];
     for attempt in 0..max_attempts {
@@ -178,9 +181,9 @@ fn hedge_pmf(primary:&Pmf,backup:&Pmf,delay:u64,cancel:CancelPolicy,limits:Limit
     Pmf::new(masses)
 }
 
-fn fold_children(children:&[NodeId],graph:&ExecutionGraph,contracts:&ContractSet,limits:Limits,depth:usize,mode:Completion,operations:&mut usize)->Result<Pmf,AnalysisError>{
-    let mut iter=children.iter();let first=iter.next().ok_or(AnalysisError::Empty)?;let mut current=evaluate_node(first,graph,contracts,limits,depth+1,operations)?;
-    for id in iter{let next=evaluate_node(id,graph,contracts,limits,depth+1,operations)?;current=current.compose(&next,mode,Some(Dependence::Independent),limits)?;}Ok(current)
+fn fold_children(children:&[NodeId],graph:&ExecutionGraph,contracts:&ContractSet,limits:Limits,depth:usize,mode:Completion,operations:&mut usize,conditions:&mut BTreeSet<String>)->Result<Pmf,AnalysisError>{
+    let mut iter=children.iter();let first=iter.next().ok_or(AnalysisError::Empty)?;let mut current=evaluate_node(first,graph,contracts,limits,depth+1,operations,conditions)?;
+    for id in iter{let next=evaluate_node(id,graph,contracts,limits,depth+1,operations,conditions)?;current=current.compose(&next,mode,Some(Dependence::Independent),limits)?;}Ok(current)
 }
 fn repeat_pmf(child:Pmf,count:u32,mode:RepeatMode,limits:Limits)->Result<Pmf,AnalysisError>{
     let mut current=Pmf::new(vec![Mass{duration_ms:0,outcome:Outcome::Success,probability:1.0}])?;
