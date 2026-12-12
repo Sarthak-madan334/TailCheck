@@ -143,10 +143,18 @@ fn hedge_pmf(primary:&Pmf,backup:&Pmf,delay:u64,cancel:CancelPolicy,limits:Limit
     let mut masses=Vec::with_capacity(needed);
     for a in &primary.masses {for b in &backup.masses {
         let backup_end=delay.checked_add(b.duration_ms).ok_or(AnalysisError::WorkLimit)?;
-        let chosen=if a.outcome==Outcome::Success && (b.outcome!=Outcome::Success || a.duration_ms<=backup_end){Mass{duration_ms:a.duration_ms,outcome:Outcome::Success,probability:a.probability*b.probability}}
-        else if b.outcome==Outcome::Success{Mass{duration_ms:backup_end,outcome:Outcome::Success,probability:a.probability*b.probability}}
-        else if a.duration_ms<=backup_end{Mass{duration_ms:a.duration_ms,outcome:a.outcome,probability:a.probability*b.probability}}
-        else{Mass{duration_ms:backup_end,outcome:b.outcome,probability:a.probability*b.probability}};
+        // A failed attempt does not win a hedge while another attempt is active.
+        // Return at the earliest success; if every attempt fails, wait for both.
+        let chosen=if a.outcome==Outcome::Success && b.outcome==Outcome::Success {
+            if a.duration_ms<=backup_end { Mass{duration_ms:a.duration_ms,outcome:Outcome::Success,probability:a.probability*b.probability} }
+            else { Mass{duration_ms:backup_end,outcome:Outcome::Success,probability:a.probability*b.probability} }
+        } else if a.outcome==Outcome::Success {
+            Mass{duration_ms:a.duration_ms,outcome:Outcome::Success,probability:a.probability*b.probability}
+        } else if b.outcome==Outcome::Success {
+            Mass{duration_ms:backup_end,outcome:Outcome::Success,probability:a.probability*b.probability}
+        } else {
+            Mass{duration_ms:a.duration_ms.max(backup_end),outcome:combine_outcome(a.outcome,b.outcome),probability:a.probability*b.probability}
+        };
         masses.push(chosen);
     }}
     Pmf::new(masses)
@@ -211,12 +219,19 @@ fn next_down(x:f64)->f64 { if x.is_nan()||x==f64::NEG_INFINITY{return x} if x==0
   let terminal=pmf(vec![Mass{duration_ms:3,outcome:Outcome::TerminalError,probability:1.0}]);
   assert_eq!(retry_pmf(terminal,4,2,&[Outcome::RetryableError],None,Limits::default()).unwrap().masses[0].duration_ms,3);
  }
- #[test] fn hedge_selects_first_success_and_respects_work_limit(){
+ #[test] fn hedge_selects_first_success_waits_after_failure_and_respects_work_limit(){
   let a=pmf(vec![Mass{duration_ms:5,outcome:Outcome::Success,probability:1.0}]);
   let b=pmf(vec![Mass{duration_ms:2,outcome:Outcome::Success,probability:1.0}]);
   let result=hedge_pmf(&a,&b,4,CancelPolicy::Cancel,Limits::default()).unwrap();
   assert_eq!(result.masses[0].duration_ms,5);
   assert!(hedge_pmf(&a,&b,4,CancelPolicy::Continue,Limits::default()).is_err());
+ }
+ #[test] fn hedge_does_not_return_on_first_failure(){
+  let primary=pmf(vec![Mass{duration_ms:2,outcome:Outcome::RetryableError,probability:1.0}]);
+  let backup=pmf(vec![Mass{duration_ms:3,outcome:Outcome::TerminalError,probability:1.0}]);
+  let result=hedge_pmf(&primary,&backup,4,CancelPolicy::Cancel,Limits::default()).unwrap();
+  assert_eq!(result.masses[0].duration_ms,7);
+  assert_eq!(result.masses[0].outcome,Outcome::TerminalError);
  }
  #[test] fn independent_enumeration_is_an_oracle_for_two_call_sequence(){
   let left=pmf(vec![Mass{duration_ms:4,outcome:Outcome::Success,probability:0.8},Mass{duration_ms:9,outcome:Outcome::Success,probability:0.2}]);
