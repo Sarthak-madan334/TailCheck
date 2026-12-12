@@ -2,9 +2,9 @@
 
 **Catch modeled latency regressions before they reach production.**
 
-TailCheck is a proposed local, Git-centric tool for checking whether a code change can breach a latency/reliability budget under explicitly declared workload and dependency contracts. It models supported behavior, compares base/head revisions and reports conditional risk with assumptions and reproducible evidence.
+TailCheck is a local Rust tool for validating load-scoped performance contracts and composing supported operation graphs. The M2 branch adds outcome-aware finite-distribution analysis, but does not yet compare Git revisions or provide certified SLO verdicts.
 
- > **Status:** M1 and an initial M2 implementation are present on the `m2-probability-composition` branch. M2 analysis currently returns `INCONCLUSIVE` with the sound universal interval `[0, 1]` because certified arithmetic is not implemented. It does not provide formal SLO pass/fail verdicts.
+**Status:** M1 and an initial M2 implementation are present on the `m2-probability-composition` branch. M2 analysis currently returns `INCONCLUSIVE` with the sound universal interval `[0, 1]` because certified arithmetic is not implemented. It does not provide formal SLO pass/fail verdicts.
 
 ## Why
 
@@ -12,7 +12,7 @@ Functional tests can pass while changes add fan-out, serial calls, retries or a 
 
 ## Example
 
-At 200ms deadline and 1% budget, base miss is .50%. Head adds a dependency with 2% slow outcomes; unrestricted risk is [2.00%,2.50%], a conditional FAIL. Synthetic fixture only; see [demo](doc/DEMO.md).
+The example in [demo](doc/DEMO.md) illustrates a proposed conditional risk calculation. It is a design fixture, not a result from the current analyzer.
 
 ## Planned capabilities
 
