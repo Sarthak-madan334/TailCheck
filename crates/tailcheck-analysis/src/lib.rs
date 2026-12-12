@@ -72,7 +72,7 @@ impl Pmf {
 /// The returned distribution is conditional on the supplied dependency contracts.
 pub fn evaluate_endpoint(
     endpoint_id: &EndpointId,
-    endpoint: &EndpointSlo,
+    _endpoint: &EndpointSlo,
     graph: &ExecutionGraph,
     contracts: &ContractSet,
     dependence: Option<Dependence>,
@@ -272,8 +272,8 @@ fn next_down(x:f64)->f64 { if x.is_nan()||x==f64::NEG_INFINITY{return x} if x==0
  }
  #[test] fn deterministic_small_parallel_cases_are_sound(){
   for t1 in 0..4u64 { for t2 in 0..4u64 {
-   let left=pmf(vec![Mass{duration_ms:t1,outcome:Outcome.Success,probability:1.0}]);
-   let right=pmf(vec![Mass{duration_ms:t2,outcome:Outcome.Success,probability:1.0}]);
+   let left=pmf(vec![Mass{duration_ms:t1,outcome:Outcome::Success,probability:1.0}]);
+   let right=pmf(vec![Mass{duration_ms:t2,outcome:Outcome::Success,probability:1.0}]);
    let composed=left.compose(&right,Completion::ParallelAll,Some(Dependence::Independent),Limits::default()).unwrap();
    let exact=if t1.max(t2)>2{1.0}else{0.0};
    let bounds=composed.estimated_deadline_miss(2);
