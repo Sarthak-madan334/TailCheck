@@ -25,7 +25,7 @@ Treat JSON keys, diagnostic codes, and exit values as interfaces. Add fields com
 
 ## M2 analyze command
 
-`tailcheck analyze --config FILE --assume-independent` evaluates finite operation graphs under an explicit independent-execution assertion. `--max-support`, `--max-intermediate`, `--max-operations`, and `--max-work` limit analysis resources. JSON sets `analysis_performed: true` and reports each endpoint's `lower`, `upper`, `budget`, `verdict`, latency-miss and unsuccessful-outcome bounds, assumptions, and diagnostics. `validate` keeps `analysis_performed: false`.
+`tailcheck analyze --config FILE --assume-independent` evaluates finite operation graphs under an explicit independence assertion covering dependency outcomes, repeat/retry executions, count selection, and branch choices. `--max-support`, `--max-intermediate`, `--max-operations`, and `--max-work` limit analysis resources. JSON sets `analysis_performed: true` and reports each endpoint's `lower`, `upper`, `budget`, `verdict`, latency-miss and unsuccessful-outcome bounds, assumptions, and diagnostics. `validate` keeps `analysis_performed: false`.
 
 PASS requires the outward-rounded upper miss bound to be at most the budget. FAIL requires the lower bound to exceed it. Otherwise the result is INCONCLUSIVE. Input errors are INVALID, unsupported semantics are UNSUPPORTED. Exit codes: 0 successful init/validate or all analyzed endpoints PASS; 1 FAIL; 2 INCONCLUSIVE; 3 invalid input or I/O; 4 unsupported behavior. The branch-level exit code takes the highest-severity result.
 

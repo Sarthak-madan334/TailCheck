@@ -32,4 +32,4 @@ M2 supports only explicitly asserted independent execution. The user-facing flag
 
 ## M2 dependency assumption
 
-M2 only composes dependencies after the user passes `--assume-independent`. This is a global modeling assertion; it is not inferred from resource groups. Shared named branch conditions are detected and rejected because an independence assertion over dependency executions does not define a joint law for a reused condition. M3 will add explicit dependence tiers and sound bounds; none are implemented by this branch.
+M2 composes stochastic operations only after the user passes `--assume-independent`. This asserts independent dependency outcomes, repeated executions, repeat-count selection, and branch choices when each is sampled. This is a global modeling assertion; it is not inferred from resource groups. Shared named branch conditions are detected and rejected because an independence assertion over dependency executions does not define a joint law for a reused condition. M3 will add explicit dependence tiers and sound bounds; none are implemented by this branch.

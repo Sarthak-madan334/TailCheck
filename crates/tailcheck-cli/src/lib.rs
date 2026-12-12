@@ -206,7 +206,7 @@ fn analyze(
                     latency_miss_upper: latency.upper,
                     unsuccessful_lower: unsuccessful.lower,
                     unsuccessful_upper: unsuccessful.upper,
-                    assumptions: vec!["independent dependency executions"],
+                    assumptions: vec!["independent dependency outcomes, repeated executions, and stochastic choices"],
                     diagnostics: Vec::new(),
                 }
             }
@@ -228,7 +228,7 @@ fn analyze(
                     unsuccessful_lower: 0.0,
                     unsuccessful_upper: 1.0,
                     assumptions: if independent {
-                        vec!["independent dependency executions"]
+                        vec!["independent dependency outcomes, repeated executions, and stochastic choices"]
                     } else {
                         Vec::new()
                     },
