@@ -101,10 +101,12 @@ fn evaluate_node(id:&NodeId, graph:&ExecutionGraph, contracts:&ContractSet, limi
         Operation::Sequential{children}=>fold_children(children,graph,contracts,limits,depth,Completion::Sequential,operations,conditions),
         Operation::ParallelAll{children}=>fold_children(children,graph,contracts,limits,depth,Completion::ParallelAll,operations,conditions),
         Operation::Repeat{count,mode,body}=>{
+            let branch_count_before=conditions.len();
             let child=evaluate_node(body,graph,contracts,limits,depth+1,operations,conditions)?;
             match count {
-                CountSpec::Fixed{value}=>{if *value as usize>limits.max_work{return Err(AnalysisError::WorkLimit)}repeat_pmf(child,*value,*mode,limits)},
+                CountSpec::Fixed{value}=>{if *value>1&&conditions.len()>branch_count_before{return Err(AnalysisError::Unsupported("repeated branch decisions require a joint condition model".into()))}if *value as usize>limits.max_work{return Err(AnalysisError::WorkLimit)}repeat_pmf(child,*value,*mode,limits)},
                 CountSpec::Distribution{points}=>{
+                    if points.iter().any(|p|p.count>1)&&conditions.len()>branch_count_before{return Err(AnalysisError::Unsupported("repeated branch decisions require a joint condition model".into()))}
                     if points.len()>limits.max_work{return Err(AnalysisError::WorkLimit)}
                     let mut arms=Vec::new();for p in points {arms.push((p.probability,repeat_pmf(child.clone(),p.count,*mode,limits)?));} mix_pmfs(arms,limits)
                 }
