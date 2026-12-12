@@ -250,7 +250,7 @@ mod property_tests {
         }
         #[test]
         fn invalid_path_like_identifier_is_rejected(prefix in "[a-z]{1,32}") {
-            prop_assert!(NodeId::new(format!("{prefix}/child")).is_err());
+            prop_assert!(NodeId::new(format!("{}/child", prefix)).is_err());
         }
     }
 }
