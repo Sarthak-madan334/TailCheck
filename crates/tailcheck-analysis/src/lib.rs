@@ -26,7 +26,7 @@ impl Pmf {
         for m in &masses { if !m.probability.is_finite() || !(0.0..=1.0).contains(&m.probability) { return Err(AnalysisError::InvalidProbability); } total+=m.probability; }
         if !total.is_finite() || (total-1.0).abs()>1e-12 { return Err(AnalysisError::InvalidMass(total)); }
         let mut merged=BTreeMap::<(u64,Outcome),f64>::new();
-        for m in masses { *merged.entry((m.duration_ms,m.outcome)).or_default() += m.probability; }
+        for m in masses { if m.probability>0.0 { *merged.entry((m.duration_ms,m.outcome)).or_default() += m.probability; } }
         Ok(Self { masses: merged.into_iter().map(|((duration_ms,outcome),probability)|Mass{duration_ms,outcome,probability}).collect() })
     }
     pub fn compose(&self, other:&Self, mode:Completion, dependence:Option<Dependence>, limits:Limits)->Result<Self,AnalysisError> {
