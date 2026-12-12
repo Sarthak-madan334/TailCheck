@@ -351,6 +351,32 @@ fn next_down(x:f64)->f64 { if x.is_nan()||x==f64::NEG_INFINITY{return x} if x==0
    for deadline in 0..5u64 {let current: f64=distribution.masses.iter().filter(|m|m.duration_ms<=deadline).map(|m|m.probability).sum();assert!(current>=previous);previous=current;}
   }}}
  }
+ #[test] fn single_branch_preserves_declared_arm_weights(){
+  use std::collections::BTreeMap;
+  use tailcheck_ir::{DependencyId,ResourceGroupId,WorkloadId};
+  let ep=EndpointId::new("branch_ep").unwrap();let workload=WorkloadId::new("w").unwrap();
+  let fast=DependencyId::new("fast").unwrap();let slow=DependencyId::new("slow").unwrap();let group=ResourceGroupId::new("g").unwrap();
+  let contract=|id:DependencyId,duration:u64|tailcheck_contracts::DependencyContract{
+   id,workload:workload.clone(),load_rps:1.0,load_range:tailcheck_contracts::LoadRange{min_rps:0.0,max_rps:2.0},
+   resource_group:group.clone(),provenance:tailcheck_contracts::Provenance::Synthetic{source:"fixture".into()},
+   measurement:tailcheck_contracts::MeasurementMetadata{window:"fixture".into(),sample_count:0,observed_load:tailcheck_contracts::LoadRange{min_rps:0.0,max_rps:2.0},expires_at:None},
+   outcomes:vec![tailcheck_contracts::OutcomePoint(duration,1.0,Outcome::Success)]
+  };
+  let root=NodeId::new("root").unwrap();let yes=NodeId::new("yes").unwrap();let no=NodeId::new("no").unwrap();
+  let nodes=BTreeMap::from([
+   (root.clone(),tailcheck_ir::Node{id:root.clone(),source:None,operation:Operation::Branch{condition:"region".into(),probability_yes:0.25,yes:yes.clone(),no:no.clone()}}),
+   (yes.clone(),tailcheck_ir::Node{id:yes.clone(),source:None,operation:Operation::Call{contract:fast.clone()}}),
+   (no.clone(),tailcheck_ir::Node{id:no.clone(),source:None,operation:Operation::Call{contract:slow.clone()}}),
+  ]);
+  let graph=ExecutionGraph{roots:BTreeMap::from([(ep.clone(),root)]),nodes,edges:vec![],dependency_uses:vec![]};
+  let contracts=ContractSet{workloads:BTreeMap::new(),resource_groups:BTreeMap::new(),dependencies:BTreeMap::from([(fast.clone(),contract(fast,2)),(slow.clone(),contract(slow,8))]),endpoints:BTreeMap::new()};
+  let slo=EndpointSlo{workload,deadline_ms:5,max_miss_probability:0.5};
+  let(pmf,bounds)=evaluate_endpoint(&ep,&slo,&graph,&contracts,Some(Dependence::Independent),Limits::default()).unwrap();
+  assert_eq!(pmf.masses.len(),2);
+  assert!(pmf.masses.iter().any(|m|m.duration_ms==2&&(m.probability-0.25).abs()<1e-12));
+  assert!(pmf.masses.iter().any(|m|m.duration_ms==8&&(m.probability-0.75).abs()<1e-12));
+  assert_eq!(bounds,ProbabilityBounds{lower:0.0,upper:1.0});
+ }
  #[test] fn independent_enumeration_is_an_oracle_for_two_call_sequence(){
   let left=pmf(vec![Mass{duration_ms:4,outcome:Outcome::Success,probability:0.8},Mass{duration_ms:9,outcome:Outcome::Success,probability:0.2}]);
   let right=pmf(vec![Mass{duration_ms:3,outcome:Outcome::Success,probability:0.5},Mass{duration_ms:8,outcome:Outcome::TerminalError,probability:0.5}]);
