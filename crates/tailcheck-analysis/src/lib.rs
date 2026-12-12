@@ -266,9 +266,9 @@ fn next_down(x:f64)->f64 { if x.is_nan()||x==f64::NEG_INFINITY{return x} if x==0
   assert!(matches!(nested,Operation::Branch{..}));
  }
  #[test] fn probability_bound_components_are_separate(){
-  let p=pmf(vec![Mass{duration_ms:9,outcome:Outcome.Success,probability:0.4},Mass{duration_ms:2,outcome:Outcome.RetryableError,probability:0.6}]);
-  assert!(p.estimated_latency_miss(5).lower<=0.4&&p.latency_miss(5).upper>=0.4);
-  assert!(p.estimated_unsuccessful().lower<=0.6&&p.unsuccessful().upper>=0.6);
+  let p=pmf(vec![Mass{duration_ms:9,outcome:Outcome::Success,probability:0.4},Mass{duration_ms:2,outcome:Outcome::RetryableError,probability:0.6}]);
+  assert!(p.estimated_latency_miss(5).lower<=0.4&&p.estimated_latency_miss(5).upper>=0.4);
+  assert!(p.estimated_unsuccessful().lower<=0.6&&p.estimated_unsuccessful().upper>=0.6);
  }
  #[test] fn deterministic_small_parallel_cases_are_sound(){
   for t1 in 0..4u64 { for t2 in 0..4u64 {
