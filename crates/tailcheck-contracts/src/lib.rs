@@ -72,7 +72,8 @@ pub fn validate_contracts(contracts: &ContractSet, tolerance: f64) -> Vec<Diagno
         if !valid_range(&d.measurement.observed_load) { out.push(diag("TCC010",format!("{p}.measurement.observed_load"),"observed load range is invalid".into())); }
         if d.measurement.window.trim().is_empty() { out.push(diag("TCC011",format!("{p}.measurement.window"),"measurement window is required".into())); }
         if matches!(&d.provenance,Provenance::Empirical{..}) && d.measurement.sample_count==0 { out.push(diag("TCC012",format!("{p}.measurement.sample_count"),"empirical contracts require a positive sample count".into())); }
-        if let Provenance::Synthetic{source}|Provenance::Empirical{source}=&d.provenance { if source.trim().is_empty(){out.push(diag("TCC013",format!("{p}.provenance.source"),"provenance source is required".into()));} }
+        let source = match &d.provenance { Provenance::Synthetic { source } | Provenance::Empirical { source } => source };
+        if source.trim().is_empty() { out.push(diag("TCC013",format!("{p}.provenance.source"),"provenance source is required".into())); }
         if !d.outcomes.is_empty() {
             let mut sum=0.0;
             for (i,OutcomePoint(_ms,probability,_outcome)) in d.outcomes.iter().enumerate(){
