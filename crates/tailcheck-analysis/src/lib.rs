@@ -185,6 +185,7 @@ fn hedge_pmf(primary:&Pmf,backup:&Pmf,delay:u64,cancel:CancelPolicy,limits:Limit
     Pmf::new(masses)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fold_children(children:&[NodeId],graph:&ExecutionGraph,contracts:&ContractSet,limits:Limits,depth:usize,mode:Completion,operations:&mut usize,conditions:&mut BTreeSet<String>)->Result<Pmf,AnalysisError>{
     let mut iter=children.iter();let first=iter.next().ok_or(AnalysisError::Empty)?;let mut current=evaluate_node(first,graph,contracts,limits,depth+1,operations,conditions)?;
     for id in iter{let next=evaluate_node(id,graph,contracts,limits,depth+1,operations,conditions)?;current=current.compose(&next,mode,Some(Dependence::Independent),limits)?;}Ok(current)
