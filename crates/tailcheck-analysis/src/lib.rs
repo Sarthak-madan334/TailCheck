@@ -11,8 +11,8 @@ pub enum Dependence { Independent }
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Mass { pub duration_ms: u64, pub outcome: Outcome, pub probability: f64 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Pmf { pub masses: Vec<Mass> }
-#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pmf { pub masses: Vec<Mass>, probability_bounds: Vec<ProbabilityBounds> }
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProbabilityBounds { pub lower: f64, pub upper: f64 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum AnalysisError { Empty, InvalidProbability, InvalidMass(f64), SupportLimit { needed: usize, limit: usize }, WorkLimit, MissingIndependenceAssertion, Unsupported(String), MissingReference(String) }
@@ -20,54 +20,89 @@ pub enum AnalysisError { Empty, InvalidProbability, InvalidMass(f64), SupportLim
 pub struct Limits { pub max_support: usize, pub max_intermediate: usize, pub max_operations: usize, pub max_work: usize }
 impl Default for Limits { fn default()->Self { Self { max_support: 100_000, max_intermediate: 100_000, max_operations: 100_000, max_work: 1_000_000 } } }
 impl Pmf {
+    /// Validates a discrete PMF without normalizing it. Input f64 values are treated as
+    /// exact binary rationals; their exact sum must equal one.
     pub fn new(masses: Vec<Mass>) -> Result<Self, AnalysisError> {
         if masses.is_empty() { return Err(AnalysisError::Empty); }
-        let mut total=0.0f64;
-        for m in &masses { if !m.probability.is_finite() || !(0.0..=1.0).contains(&m.probability) { return Err(AnalysisError::InvalidProbability); } total+=m.probability; }
-        if !total.is_finite() || (total-1.0).abs()>1e-12 { return Err(AnalysisError::InvalidMass(total)); }
-        let mut merged=BTreeMap::<(u64,Outcome),f64>::new();
-        for m in masses { if m.probability>0.0 { *merged.entry((m.duration_ms,m.outcome)).or_default() += m.probability; } }
-        Ok(Self { masses: merged.into_iter().map(|((duration_ms,outcome),probability)|Mass{duration_ms,outcome,probability}).collect() })
+        let mut exact = ExactProbabilitySum::default();
+        let mut diagnostic_total = 0.0;
+        for mass in &masses {
+            if !mass.probability.is_finite() || !(0.0..=1.0).contains(&mass.probability) {
+                return Err(AnalysisError::InvalidProbability);
+            }
+            exact.add(mass.probability).ok_or(AnalysisError::InvalidProbability)?;
+            diagnostic_total += mass.probability;
+        }
+        if !exact.is_one() {
+            return Err(AnalysisError::InvalidMass(diagnostic_total));
+        }
+        let mut merged = BTreeMap::<(u64, Outcome), ProbabilityBounds>::new();
+        for mass in masses {
+            if mass.probability == 0.0 { continue; }
+            let key=(mass.duration_ms,mass.outcome);
+            let entry=merged.entry(key).or_insert(ProbabilityBounds{lower:0.0,upper:0.0});
+            *entry=add_bounds(*entry,ProbabilityBounds{lower:mass.probability,upper:mass.probability});
+        }
+        Self::from_bounds(merged)
     }
+
+    fn from_bounds(merged:BTreeMap<(u64,Outcome),ProbabilityBounds>)->Result<Self,AnalysisError>{
+        if merged.is_empty(){return Err(AnalysisError::Empty)}
+        let mut total=ProbabilityBounds{lower:0.0,upper:0.0};
+        for bounds in merged.values(){
+            if !bounds.lower.is_finite()||!bounds.upper.is_finite()||bounds.lower<0.0||bounds.upper>1.0||bounds.lower>bounds.upper{
+                return Err(AnalysisError::InvalidProbability);
+            }
+            total=add_bounds(total,*bounds);
+        }
+        if total.lower>1.0||total.upper<1.0{return Err(AnalysisError::InvalidMass(total.upper))}
+        let mut masses=Vec::with_capacity(merged.len());
+        let mut probability_bounds=Vec::with_capacity(merged.len());
+        for ((duration_ms,outcome),bounds) in merged {
+            if bounds.upper==0.0{continue}
+            let probability=(bounds.lower+bounds.upper)*0.5;
+            masses.push(Mass{duration_ms,outcome,probability});
+            probability_bounds.push(bounds);
+        }
+        if masses.is_empty(){return Err(AnalysisError::Empty)}
+        Ok(Self{masses,probability_bounds})
+    }
+
     pub fn compose(&self, other:&Self, mode:Completion, dependence:Option<Dependence>, limits:Limits)->Result<Self,AnalysisError> {
         if dependence != Some(Dependence::Independent) { return Err(AnalysisError::MissingIndependenceAssertion); }
         let needed=self.masses.len().checked_mul(other.masses.len()).ok_or(AnalysisError::SupportLimit{needed:usize::MAX,limit:limits.max_support})?;
         if needed>limits.max_work { return Err(AnalysisError::WorkLimit); }
         if needed>limits.max_support { return Err(AnalysisError::SupportLimit{needed,limit:limits.max_support}); }
         if needed>limits.max_intermediate { return Err(AnalysisError::SupportLimit{needed,limit:limits.max_intermediate}); }
-        let mut merged=BTreeMap::<(u64,Outcome),f64>::new();
-        for a in &self.masses { for b in &other.masses {
+        let mut merged=BTreeMap::<(u64,Outcome),ProbabilityBounds>::new();
+        for (i,a) in self.masses.iter().enumerate() { for (j,b) in other.masses.iter().enumerate() {
+            let probability=mul_bounds(self.probability_bounds[i],other.probability_bounds[j]);
             if mode==Completion::Sequential && a.outcome!=Outcome::Success {
-                *merged.entry((a.duration_ms,a.outcome)).or_default() += a.probability*b.probability;
+                add_mass_bounds(&mut merged,(a.duration_ms,a.outcome),probability);
                 continue;
             }
             let duration_ms=match mode { Completion::Sequential=>a.duration_ms.checked_add(b.duration_ms).ok_or(AnalysisError::WorkLimit)?, Completion::ParallelAll=>a.duration_ms.max(b.duration_ms) };
             let outcome=combine_outcome(a.outcome,b.outcome);
-            *merged.entry((duration_ms,outcome)).or_default() += a.probability*b.probability;
+            add_mass_bounds(&mut merged,(duration_ms,outcome),probability);
         }}
-        Self::new(merged.into_iter().map(|((duration_ms,outcome),probability)|Mass{duration_ms,outcome,probability}).collect())
+        Self::from_bounds(merged)
     }
-    pub fn estimated_deadline_miss(&self, deadline_ms:u64)->ProbabilityBounds {
-        self.probability_for(|m| m.duration_ms>deadline_ms || m.outcome!=Outcome::Success)
+
+    pub fn deadline_miss(&self, deadline_ms:u64)->ProbabilityBounds {
+        self.probability_for(|m|m.duration_ms>deadline_ms||m.outcome!=Outcome::Success)
     }
-    /// Bounds for latency beyond the deadline, independent of endpoint outcome.
-    pub fn estimated_latency_miss(&self, deadline_ms:u64)->ProbabilityBounds {
-        self.probability_for(|m| m.duration_ms>deadline_ms)
+    pub fn latency_miss(&self, deadline_ms:u64)->ProbabilityBounds {
+        self.probability_for(|m|m.duration_ms>deadline_ms)
     }
-    /// Bounds for an unsuccessful endpoint outcome, independent of latency.
-    pub fn estimated_unsuccessful(&self)->ProbabilityBounds {
-        self.probability_for(|m| m.outcome!=Outcome::Success)
+    pub fn unsuccessful(&self)->ProbabilityBounds {
+        self.probability_for(|m|m.outcome!=Outcome::Success)
     }
-    fn probability_for(&self, event:impl Fn(&Mass)->bool)->ProbabilityBounds {
-        let mut probability=0.0f64;
-        for mass in &self.masses { if event(mass) { probability+=mass.probability; } }
-        // Outward widening includes rounding in this finite sum; results close to a budget
-        // remain inconclusive rather than being reported as a point-estimate verdict.
-        let error=f64::EPSILON*(self.masses.len() as f64+2.0)*4.0;
-        ProbabilityBounds{lower:next_down((probability-error).max(0.0)).max(0.0),upper:next_up((probability+error).min(1.0)).min(1.0)}
+    fn probability_for(&self,event:impl Fn(&Mass)->bool)->ProbabilityBounds{
+        let mut total=ProbabilityBounds{lower:0.0,upper:0.0};
+        for (i,mass) in self.masses.iter().enumerate(){if event(mass){total=add_bounds(total,self.probability_bounds[i]);}}
+        total
     }
 }
-
 /// Evaluate an endpoint using only the explicitly asserted independent composition model.
 /// The returned distribution is conditional on the supplied dependency contracts.
 pub fn evaluate_endpoint(
