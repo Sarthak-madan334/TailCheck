@@ -28,3 +28,8 @@ Adding a variant requires updating serde behavior, child traversal, graph edge c
 ## M2 analysis output
 
 M2 retains the same IR and evaluates each endpoint root into an outcome-labelled finite PMF. The CLI reports a lower and upper miss probability, the configured endpoint budget, verdict, and assumptions. Independence must be asserted by the user with `--assume-independent`; a missing assertion is inconclusive. M3 correlation tiers are not inferred from resource-group IDs.
+
+
+## M2 analysis constraints
+
+Analysis preserves duration and outcome in each PMF row. Sequential composition stops at the first non-success; parallel-all waits for every child and takes the maximum duration. The analysis rejects repeated branch-condition names until a joint condition model exists. It rejects bounded-unknown repeat counts and continuing timeout/hedge work. These limits are analysis rules and do not change the schema's descriptive IR.
