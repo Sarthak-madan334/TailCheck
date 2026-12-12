@@ -26,3 +26,8 @@ No calendar estimate is implied. A milestone is complete only when its tests, do
 ## M2 boundary
 
 M2 composes finite outcome PMFs under explicit independence, including sequence, parallel-all, fixed and probabilistic repeats, branches, mixtures, retries, and cancel-on-timeout or cancel-on-hedge paths. It does not implement correlated resource groups, unrestricted dependence LPs, Git comparison, source parsing, or production calibration. Those remain later milestone work.
+
+
+## M2 status on the probability-composition branch
+
+M2 has an initial discrete outcome-PMF composer, CLI analysis command, resource limits, and focused tests. Its supported composition model requires an explicit independence assertion. The branch does not implement M3 dependence tiers or proof-grade arithmetic, and unsupported joint behaviors remain inconclusive/unsupported. M2 verification status is determined by the latest CI run on `m2-probability-composition`; documentation must not describe this as a formal guarantee.
