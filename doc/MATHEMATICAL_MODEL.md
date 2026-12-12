@@ -24,3 +24,9 @@ For sequential independent durations, latency is a sum and requires convolution.
 ## Numerical guarantees
 
 A later verifier must use exact arithmetic or outward-rounded bounds where needed. It must check probability mass, monotone CDFs, support limits, and numerical error. M1 stores distributions but implements no mathematical composition or endpoint verdict.
+
+## M2 implemented subset
+
+The analysis crate composes finite PMFs under an explicit independent-execution assertion. Sequential durations add and stop accumulating after an unsuccessful result. Parallel-all durations use the maximum child duration. A repeat count PMF is evaluated for every count and mixed by its declared mass. Retry is modeled as independent attempts and only configured retryable outcomes trigger another attempt. Timeout with continuing work and hedge with continuing work are unsupported because their residual load is not represented in the endpoint PMF.
+
+M2 widens the calculated miss mass by a floating-point summation allowance. This is a conservative engineering interval, not a formal proof certificate. The CLI reports bounds and assumptions. M3 remains necessary for dependence bounds and stronger numerical guarantees.
