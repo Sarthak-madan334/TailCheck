@@ -1,0 +1,234 @@
+//! Outcome-aware finite PMF composition. Composition requires an explicit independence assertion.
+use std::collections::BTreeMap;
+use serde::{Deserialize, Serialize};
+use tailcheck_ir::{CancelPolicy, CountSpec, EndpointId, ExecutionGraph, NodeId, Operation, Outcome, RepeatMode};
+use tailcheck_contracts::{ContractSet, EndpointSlo};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Completion { Sequential, ParallelAll }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dependence { Independent }
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Mass { pub duration_ms: u64, pub outcome: Outcome, pub probability: f64 }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Pmf { pub masses: Vec<Mass> }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProbabilityBounds { pub lower: f64, pub upper: f64 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AnalysisError { Empty, InvalidProbability, InvalidMass(f64), SupportLimit { needed: usize, limit: usize }, WorkLimit, MissingIndependenceAssertion, Unsupported(String), MissingReference(String) }
+#[derive(Clone, Copy, Debug)]
+pub struct Limits { pub max_support: usize, pub max_work: usize }
+impl Default for Limits { fn default()->Self { Self { max_support: 100_000, max_work: 1_000_000 } } }
+impl Pmf {
+    pub fn new(masses: Vec<Mass>) -> Result<Self, AnalysisError> {
+        if masses.is_empty() { return Err(AnalysisError::Empty); }
+        let mut total=0.0f64;
+        for m in &masses { if !m.probability.is_finite() || !(0.0..=1.0).contains(&m.probability) { return Err(AnalysisError::InvalidProbability); } total+=m.probability; }
+        if !total.is_finite() || (total-1.0).abs()>1e-12 { return Err(AnalysisError::InvalidMass(total)); }
+        let mut merged=BTreeMap::<(u64,Outcome),f64>::new();
+        for m in masses { *merged.entry((m.duration_ms,m.outcome)).or_default() += m.probability; }
+        Ok(Self { masses: merged.into_iter().map(|((duration_ms,outcome),probability)|Mass{duration_ms,outcome,probability}).collect() })
+    }
+    pub fn compose(&self, other:&Self, mode:Completion, dependence:Option<Dependence>, limits:Limits)->Result<Self,AnalysisError> {
+        if dependence != Some(Dependence::Independent) { return Err(AnalysisError::MissingIndependenceAssertion); }
+        let needed=self.masses.len().checked_mul(other.masses.len()).ok_or(AnalysisError::SupportLimit{needed:usize::MAX,limit:limits.max_support})?;
+        if needed>limits.max_work { return Err(AnalysisError::WorkLimit); }
+        if needed>limits.max_support { return Err(AnalysisError::SupportLimit{needed,limit:limits.max_support}); }
+        let mut merged=BTreeMap::<(u64,Outcome),f64>::new();
+        for a in &self.masses { for b in &other.masses {
+            if mode==Completion::Sequential && a.outcome!=Outcome::Success {
+                *merged.entry((a.duration_ms,a.outcome)).or_default() += a.probability*b.probability;
+                continue;
+            }
+            let duration_ms=match mode { Completion::Sequential=>a.duration_ms.checked_add(b.duration_ms).ok_or(AnalysisError::WorkLimit)?, Completion::ParallelAll=>a.duration_ms.max(b.duration_ms) };
+            let outcome=combine_outcome(a.outcome,b.outcome);
+            *merged.entry((duration_ms,outcome)).or_default() += a.probability*b.probability;
+        }}
+        Self::new(merged.into_iter().map(|((duration_ms,outcome),probability)|Mass{duration_ms,outcome,probability}).collect())
+    }
+    pub fn deadline_miss(&self, deadline_ms:u64)->ProbabilityBounds {
+        let mut miss=0.0f64;
+        for m in &self.masses { if m.duration_ms>deadline_ms || m.outcome!=Outcome::Success { miss+=m.probability; } }
+        // A conservative summation allowance grows with the number of represented masses.
+        let error=f64::EPSILON*(self.masses.len() as f64+2.0)*4.0;
+        ProbabilityBounds{lower:next_down((miss-error).max(0.0)).max(0.0),upper:next_up((miss+error).min(1.0)).min(1.0)}
+    }
+}
+
+/// Evaluate an endpoint using only the explicitly asserted independent composition model.
+/// The returned distribution is conditional on the supplied dependency contracts.
+pub fn evaluate_endpoint(
+    endpoint_id: &EndpointId,
+    endpoint: &EndpointSlo,
+    graph: &ExecutionGraph,
+    contracts: &ContractSet,
+    dependence: Option<Dependence>,
+    limits: Limits,
+) -> Result<(Pmf, ProbabilityBounds), AnalysisError> {
+    if dependence != Some(Dependence::Independent) { return Err(AnalysisError::MissingIndependenceAssertion); }
+    let root = graph.roots.get(endpoint_id).ok_or_else(|| AnalysisError::MissingReference(format!("endpoint {endpoint_id}")))?;
+    let pmf = evaluate_node(root, graph, contracts, limits, 0)?;
+    let bounds = pmf.deadline_miss(endpoint.deadline_ms);
+    Ok((pmf, bounds))
+}
+
+fn evaluate_node(id:&NodeId, graph:&ExecutionGraph, contracts:&ContractSet, limits:Limits, depth:usize)->Result<Pmf,AnalysisError>{
+    if depth>128{return Err(AnalysisError::WorkLimit)}
+    let node=graph.nodes.get(id).ok_or_else(||AnalysisError::MissingReference(id.to_string()))?;
+    match &node.operation {
+        Operation::Call{contract}=>{
+            let d=contracts.dependencies.get(contract).ok_or_else(||AnalysisError::MissingReference(contract.to_string()))?;
+            Pmf::new(d.outcomes.iter().map(|o|Mass{duration_ms:o.0,outcome:o.2,probability:o.1}).collect())
+        }
+        Operation::Sequential{children}=>fold_children(children,graph,contracts,limits,depth,Completion::Sequential),
+        Operation::ParallelAll{children}=>fold_children(children,graph,contracts,limits,depth,Completion::ParallelAll),
+        Operation::Repeat{count,mode,body}=>{
+            let child=evaluate_node(body,graph,contracts,limits,depth+1)?;
+            match count {
+                CountSpec::Fixed{value}=>repeat_pmf(child,*value,*mode,limits),
+                CountSpec::Distribution{points}=>{
+                    let mut arms=Vec::new();for p in points {arms.push((p.probability,repeat_pmf(child.clone(),p.count,*mode,limits)?));} mix_pmfs(arms,limits)
+                }
+                CountSpec::BoundedUnknown{..}=>Err(AnalysisError::Unsupported("bounded unknown repeat count has no probability law".into())),
+            }
+        }
+        Operation::Branch{probability_yes,yes,no,..}=>mix_pmfs(vec![(*probability_yes,evaluate_node(yes,graph,contracts,limits,depth+1)?),(1.0-*probability_yes,evaluate_node(no,graph,contracts,limits,depth+1)?)],limits),
+        Operation::Mixture{arms}=>{let mut pmfs=Vec::new();for a in arms{pmfs.push((a.probability,evaluate_node(&a.node,graph,contracts,limits,depth+1)?));}mix_pmfs(pmfs,limits)}
+        Operation::Timeout{deadline_ms,body,cancel}=>{
+            let inner=evaluate_node(body,graph,contracts,limits,depth+1)?;
+            if *cancel==CancelPolicy::Continue{return Err(AnalysisError::Unsupported("timeout with continuing work has unmodeled downstream effects".into()))}
+            Pmf::new(inner.masses.into_iter().map(|m|if m.duration_ms>*deadline_ms{Mass{duration_ms:*deadline_ms,outcome:Outcome::Timeout,probability:m.probability}}else{m}).collect())
+        }
+        Operation::Retry{max_attempts,backoff_ms,retryable_outcomes,global_deadline_ms,body}=>{
+            let inner=evaluate_node(body,graph,contracts,limits,depth+1)?;
+            retry_pmf(inner,*max_attempts,*backoff_ms,retryable_outcomes,*global_deadline_ms,limits)
+        }
+        Operation::Hedge{delay_ms,primary,backup,cancel}=>{
+            let a=evaluate_node(primary,graph,contracts,limits,depth+1)?;
+            let b=evaluate_node(backup,graph,contracts,limits,depth+1)?;
+            hedge_pmf(&a,&b,*delay_ms,*cancel,limits)
+        }
+        Operation::Unknown{reason}=>Err(AnalysisError::Unsupported(reason.clone())),
+    }
+}
+
+fn retry_pmf(body:Pmf,max_attempts:u32,backoff:u64,retryable:&[Outcome],deadline:Option<u64>,limits:Limits)->Result<Pmf,AnalysisError>{
+    if max_attempts==0{return Err(AnalysisError::Unsupported("retry attempt count must be positive".into()))}
+    #[derive(Clone,Copy)]struct State{duration:u64,outcome:Outcome,p:f64,active:bool,initial:bool}
+    let mut states=vec![State{duration:0,outcome:Outcome::Success,p:1.0,active:true,initial:true}];
+    for attempt in 0..max_attempts {
+        let mut next=Vec::new();
+        for state in states {
+            if !state.active {next.push(state);continue}
+            let pause=if state.initial{0}else{backoff};
+            for m in &body.masses {
+                let elapsed=state.duration.checked_add(pause).and_then(|x|x.checked_add(m.duration_ms)).ok_or(AnalysisError::WorkLimit)?;
+                let (duration,outcome)=if deadline.is_some_and(|d|elapsed>d){(deadline.unwrap_or(0),Outcome::Timeout)}else{(elapsed,m.outcome)};
+                let active=attempt+1<max_attempts && retryable.contains(&outcome);
+                next.push(State{duration,outcome,p:state.p*m.probability,active,initial:false});
+                if next.len()>limits.max_support{return Err(AnalysisError::SupportLimit{needed:next.len(),limit:limits.max_support})}
+                if next.len()>limits.max_work{return Err(AnalysisError::WorkLimit)}
+            }
+        }
+        states=next;
+    }
+    Pmf::new(states.into_iter().map(|s|Mass{duration_ms:s.duration,outcome:s.outcome,probability:s.p}).collect())
+}
+
+fn hedge_pmf(primary:&Pmf,backup:&Pmf,delay:u64,cancel:CancelPolicy,limits:Limits)->Result<Pmf,AnalysisError>{
+    if cancel==CancelPolicy::Continue{return Err(AnalysisError::Unsupported("a continuing hedge leaves background work whose load is outside the endpoint latency PMF".into()))}
+    let needed=primary.masses.len().checked_mul(backup.masses.len()).ok_or(AnalysisError::WorkLimit)?;
+    if needed>limits.max_work{return Err(AnalysisError::WorkLimit)}
+    if needed>limits.max_support{return Err(AnalysisError::SupportLimit{needed,limit:limits.max_support})}
+    let mut masses=Vec::with_capacity(needed);
+    for a in &primary.masses {for b in &backup.masses {
+        let backup_end=delay.checked_add(b.duration_ms).ok_or(AnalysisError::WorkLimit)?;
+        let chosen=if a.outcome==Outcome::Success && (b.outcome!=Outcome::Success || a.duration_ms<=backup_end){Mass{duration_ms:a.duration_ms,outcome:Outcome::Success,probability:a.probability*b.probability}}
+        else if b.outcome==Outcome::Success{Mass{duration_ms:backup_end,outcome:Outcome::Success,probability:a.probability*b.probability}}
+        else if a.duration_ms<=backup_end{Mass{duration_ms:a.duration_ms,outcome:a.outcome,probability:a.probability*b.probability}}
+        else{Mass{duration_ms:backup_end,outcome:b.outcome,probability:a.probability*b.probability}};
+        masses.push(chosen);
+    }}
+    Pmf::new(masses)
+}
+
+fn fold_children(children:&[NodeId],graph:&ExecutionGraph,contracts:&ContractSet,limits:Limits,depth:usize,mode:Completion)->Result<Pmf,AnalysisError>{
+    let mut iter=children.iter();let first=iter.next().ok_or(AnalysisError::Empty)?;let mut current=evaluate_node(first,graph,contracts,limits,depth+1)?;
+    for id in iter{let next=evaluate_node(id,graph,contracts,limits,depth+1)?;current=current.compose(&next,mode,Some(Dependence::Independent),limits)?;}Ok(current)
+}
+fn repeat_pmf(child:Pmf,count:u32,mode:RepeatMode,limits:Limits)->Result<Pmf,AnalysisError>{
+    let mut current=Pmf::new(vec![Mass{duration_ms:0,outcome:Outcome::Success,probability:1.0}])?;
+    let completion=match mode{RepeatMode::Serial=>Completion::Sequential,RepeatMode::ParallelAll=>Completion::ParallelAll};
+    for _ in 0..count{current=current.compose(&child,completion,Some(Dependence::Independent),limits)?;}Ok(current)
+}
+fn mix_pmfs(arms:Vec<(f64,Pmf)>,limits:Limits)->Result<Pmf,AnalysisError>{
+    if arms.is_empty(){return Err(AnalysisError::Empty)}let mut sum=0.0;let mut masses=Vec::new();
+    for(weight,pmf)in arms{if !weight.is_finite()||!(0.0..=1.0).contains(&weight){return Err(AnalysisError::InvalidProbability)}sum+=weight;let needed=masses.len().checked_add(pmf.masses.len()).ok_or(AnalysisError::WorkLimit)?;if needed>limits.max_support{return Err(AnalysisError::SupportLimit{needed,limit:limits.max_support})}for m in pmf.masses{masses.push(Mass{probability:m.probability*weight,..m});}}
+    if (sum-1.0).abs()>1e-12{return Err(AnalysisError::InvalidMass(sum))}Pmf::new(masses)
+}
+fn combine_outcome(a:Outcome,b:Outcome)->Outcome {
+    use Outcome::*;
+    if a==TerminalError || b==TerminalError { TerminalError }
+    else if a==Timeout || b==Timeout { Timeout }
+    else if a==Cancelled || b==Cancelled { Cancelled }
+    else if a==RetryableError || b==RetryableError { RetryableError }
+    else { Success }
+}
+fn next_up(x:f64)->f64 { if x.is_nan()||x==f64::INFINITY{return x} if x==0.0{return f64::from_bits(1)} let b=x.to_bits(); f64::from_bits(if x>0.0{b+1}else{b-1}) }
+fn next_down(x:f64)->f64 { if x.is_nan()||x==f64::NEG_INFINITY{return x} if x==0.0{return -f64::from_bits(1)} let b=x.to_bits(); f64::from_bits(if x>0.0{b-1}else{b+1}) }
+
+#[cfg(test)] mod tests {
+ use super::*;
+ fn pmf(masses:Vec<Mass>)->Pmf{Pmf::new(masses).unwrap()}
+ #[test] fn sequential_sum_and_parallel_max_preserve_outcomes(){
+  let a=pmf(vec![Mass{duration_ms:4,outcome:Outcome::Success,probability:0.5},Mass{duration_ms:8,outcome:Outcome::RetryableError,probability:0.5}]);
+  let b=pmf(vec![Mass{duration_ms:3,outcome:Outcome::Success,probability:1.0}]);
+  let seq=a.compose(&b,Completion::Sequential,Some(Dependence::Independent),Limits::default()).unwrap();
+  assert!(seq.masses.iter().any(|m|m.duration_ms==7&&m.outcome==Outcome::Success));
+  assert!(seq.masses.iter().any(|m|m.duration_ms==11&&m.outcome==Outcome::RetryableError));
+  let par=a.compose(&b,Completion::ParallelAll,Some(Dependence::Independent),Limits::default()).unwrap();
+  assert!(par.masses.iter().any(|m|m.duration_ms==4));
+ }
+ #[test] fn refuses_implicit_independence(){let p=pmf(vec![Mass{duration_ms:1,outcome:Outcome::Success,probability:1.0}]);assert_eq!(p.compose(&p,Completion::Sequential,None,Limits::default()),Err(AnalysisError::MissingIndependenceAssertion));}
+ #[test] fn mass_and_support_are_checked(){assert!(matches!(Pmf::new(vec![Mass{duration_ms:1,outcome:Outcome::Success,probability:0.8}]),Err(AnalysisError::InvalidMass(_))));let p=pmf(vec![Mass{duration_ms:1,outcome:Outcome::Success,probability:1.0}]);assert!(matches!(p.compose(&p,Completion::Sequential,Some(Dependence::Independent),Limits{max_support:0,max_work:4}),Err(AnalysisError::SupportLimit{..})));}
+ #[test] fn deadline_boundary_is_not_a_miss(){let p=pmf(vec![Mass{duration_ms:5,outcome:Outcome::Success,probability:1.0}]);assert!(p.deadline_miss(5).upper<1e-12);}
+ #[test] fn count_distribution_is_mixed_across_each_count(){
+  let child=pmf(vec![Mass{duration_ms:10,outcome:Outcome::Success,probability:1.0}]);
+  let once=repeat_pmf(child.clone(),1,RepeatMode::Serial,Limits::default()).unwrap();
+  let twice=repeat_pmf(child,2,RepeatMode::Serial,Limits::default()).unwrap();
+  let mixed=mix_pmfs(vec![(0.25,once),(0.75,twice)],Limits::default()).unwrap();
+  assert!(mixed.masses.iter().any(|m|m.duration_ms==10&&m.probability==0.25));
+  assert!(mixed.masses.iter().any(|m|m.duration_ms==20&&m.probability==0.75));
+ }
+ #[test] fn retry_stops_on_success_and_retries_only_selected_outcomes(){
+  let body=pmf(vec![Mass{duration_ms:2,outcome:Outcome::Success,probability:0.5},Mass{duration_ms:3,outcome:Outcome::RetryableError,probability:0.5}]);
+  let retried=retry_pmf(body,2,1,&[Outcome::RetryableError],None,Limits::default()).unwrap();
+  let fast_success=retried.masses.iter().find(|m|m.duration_ms==2&&m.outcome==Outcome::Success).unwrap();
+  assert!((fast_success.probability-0.5).abs()<1e-12);
+  let second_attempt=retried.masses.iter().find(|m|m.duration_ms==6&&m.outcome==Outcome::Success).unwrap();
+  assert!((second_attempt.probability-0.25).abs()<1e-12);
+  let terminal=pmf(vec![Mass{duration_ms:3,outcome:Outcome::TerminalError,probability:1.0}]);
+  assert_eq!(retry_pmf(terminal,4,2,&[Outcome::RetryableError],None,Limits::default()).unwrap().masses[0].duration_ms,3);
+ }
+ #[test] fn hedge_selects_first_success_and_respects_work_limit(){
+  let a=pmf(vec![Mass{duration_ms:5,outcome:Outcome::Success,probability:1.0}]);
+  let b=pmf(vec![Mass{duration_ms:2,outcome:Outcome::Success,probability:1.0}]);
+  let result=hedge_pmf(&a,&b,4,CancelPolicy::Cancel,Limits::default()).unwrap();
+  assert_eq!(result.masses[0].duration_ms,5);
+  assert!(hedge_pmf(&a,&b,4,CancelPolicy::Continue,Limits::default()).is_err());
+ }
+ #[test] fn independent_enumeration_is_an_oracle_for_two_call_sequence(){
+  let left=pmf(vec![Mass{duration_ms:4,outcome:Outcome::Success,probability:0.8},Mass{duration_ms:9,outcome:Outcome::Success,probability:0.2}]);
+  let right=pmf(vec![Mass{duration_ms:3,outcome:Outcome::Success,probability:0.5},Mass{duration_ms:8,outcome:Outcome::TerminalError,probability:0.5}]);
+  let analyzed=left.compose(&right,Completion::Sequential,Some(Dependence::Independent),Limits::default()).unwrap();
+  // Reference enumerator intentionally uses direct pair enumeration and no PMF helpers.
+  let mut exact=0.0;
+  for (ta,oa,pa) in [(4,Outcome::Success,0.8),(9,Outcome::Success,0.2)] {
+   for (tb,ob,pb) in [(3,Outcome::Success,0.5),(8,Outcome::TerminalError,0.5)] {
+    if ta+tb>10 || oa!=Outcome::Success || ob!=Outcome::Success { exact+=pa*pb; }
+   }
+  }
+  let bound=analyzed.deadline_miss(10);
+  assert!(bound.lower<=exact&&exact<=bound.upper);
+ }
+}
