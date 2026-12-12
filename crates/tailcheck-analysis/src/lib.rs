@@ -320,7 +320,7 @@ fn next_down(x:f64)->f64 { if x.is_nan()||x==f64::NEG_INFINITY{return x} if x==0
  }
  #[test] fn endpoint_refuses_multiple_branch_factors_without_joint_model(){
   use std::collections::BTreeMap;
-  use tailcheck_ir::{Node,WorkloadId};
+  use tailcheck_ir::WorkloadId;
   let ids=["root","inner","left","right","other"].map(|v|NodeId::new(v).unwrap());
   let root=ids[0].clone();let inner=ids[1].clone();let yes=ids[2].clone();let no=ids[3].clone();let other=ids[4].clone();
   let nodes=BTreeMap::from([
