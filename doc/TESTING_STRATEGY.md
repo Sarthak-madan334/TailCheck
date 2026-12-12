@@ -16,3 +16,7 @@ Probability analysis needs exact tiny-model oracles, edge cases at zero and one,
 ## CI and evidence
 
 CI currently formats, compiles, lints, tests, and builds docs on three operating systems. Keep the reference simulator independent. Record failures and limitations accurately. A passing test suite verifies only the covered behaviors and does not prove the model matches production.
+
+## M2 oracle cases
+
+The analyzer suite compares tiny distributions against direct Cartesian-product enumeration implemented separately from the PMF composer. Include sequence duration sums, parallel maxima, terminal outcomes, retry stopping rules, timeout boundaries, and count mixtures. Every exact reference risk must lie inside the reported interval. Property tests should use bounded support and reproducible proptest seeds.
