@@ -18,3 +18,16 @@ Ruff and tree-sitter provide parser options; Kani, Loom and Miri offer Rust veri
 ## Name status
 
 The exact crates.io API lookup was inaccessible in this check, and search did not establish whether the exact crate name is available. Treat TailCheck as provisional. Before release, query the registry directly and check hyphen/underscore collisions. No reservation or publication was attempted.
+
+
+## How to read this survey
+
+The listed work overlaps with parts of TailCheck, including probabilistic service composition, trace-based critical path analysis, performance debugging, and confidence intervals. The projects use different inputs and goals, so comparisons should name the specific capability rather than claim direct equivalence. The list is selective and does not establish novelty.
+
+## Research questions
+
+Compare each method on its source of workload evidence, representation of code behavior, queueing assumptions, treatment of dependence, uncertainty bounds, change workflow, runtime cost, and validation method. Check primary papers and project pages before relying on publication details or feature claims.
+
+## Product positioning
+
+TailCheck's intended contribution is a local change-review workflow grounded in explicit load-scoped contracts and visible assumptions. Similarity to prior tools is a reason for a precise evaluation, not a reason to claim that the problem is already solved or that TailCheck is first.

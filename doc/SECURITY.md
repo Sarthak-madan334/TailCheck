@@ -11,3 +11,16 @@ Never execute source. Git fixed argv, sanitized environment, timeout/output cap.
 ## Acceptance and status
 
 Controls are requirements, not an audit claim. Establish private vulnerability reporting before release.
+
+
+## Input and process boundaries
+
+TOML files and future source repositories are untrusted input. Enforce byte, depth, node, support, and execution limits before expensive work. Never import or run application source. Future Git commands must use fixed argument arrays, a sanitized environment, explicit timeouts, and bounded output.
+
+## Filesystem and data handling
+
+Canonicalize paths before writes and guard against traversal and symlink escape. `init` must not overwrite an existing file without explicit force. Avoid printing secrets from environment variables, repository content, or telemetry. If telemetry ingestion is added, minimize attributes and avoid collecting payloads by default.
+
+## Supply chain and reporting
+
+Review dependencies, licenses, action versions, and permissions. CI should use least privilege, especially for forked changes. Security controls listed here are requirements and have not been independently audited.

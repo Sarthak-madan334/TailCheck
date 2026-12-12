@@ -11,3 +11,16 @@ Verification changes require correctness argument, exact tiny-model oracle cases
 ## Acceptance and status
 
 Benchmark claims require reproducible held-out data, denominators and uncertainty. Define private security channel before public release.
+
+
+## Development workflow
+
+Keep changes within the milestone being implemented. Read the relevant design documents before changing an operation or contract field. Update examples, tests, CLI behavior, and documentation in the same change when the public schema changes. Keep unsupported behavior explicit and fail closed.
+
+## Review checklist
+
+A review should check error paths, resource caps, deterministic output, path handling, probability validation, and whether evidence load matches the estimated offered load. For semantic changes, include small hand-checkable fixtures and explain the assumptions. Never describe an estimate as a proof or an M1 validation result as SLO compliance.
+
+## Local checks
+
+Use `cargo fmt --all`, `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets`, and `cargo test --workspace`. The repository CI runs these checks across three operating systems. Update this section when the supported toolchain or commands change.

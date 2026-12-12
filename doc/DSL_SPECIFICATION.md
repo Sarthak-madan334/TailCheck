@@ -7,3 +7,18 @@ Workloads require positive `load_rps`, `deployment`, and `traffic_class`; option
 Endpoints require workload, positive deadline, max miss probability in [0,1], and one or more `[[endpoints.<id>.operations]]` entries. Operations: `call`, `sequential`, `parallel_all`, `repeat`, `branch`, `mixture`, `retry`, `timeout`, `hedge`. Unknown kinds are rejected as unsupported. `repeat.count` supports fixed, normalized discrete distribution, or bounded unknown. Branch/mixture probabilities are validated. Nested operation fields are strict.
 
 The validator applies default 1 MiB input, 128 nesting-level, and 10,000-node limits. It checks a structural offered-load estimate against each dependency's declared load range. Retry and hedge use conservative call multiplicities; branch, mixture, and distribution counts use expected multiplicity. This does not model queueing, correlated arrivals, actual runtime cancellation, latency composition, or SLO risk. See the [M1 report](M1_IMPLEMENTATION_REPORT.md).
+
+
+## Authoring and validation
+
+Start each file with `schema_version = 1`. Define workloads, resource groups, dependencies, and endpoints as named TOML tables. Every dependency links to one workload and resource group, declares a load interval, records provenance and measurement metadata, and supplies duration/probability/outcome rows whose probabilities sum to one.
+
+Each endpoint contains one or more operation tables. Nested operations express calls, sequential and parallel groups, repeats, branches, mixtures, retries, timeouts, and hedges. IDs use portable ASCII letters, digits, dots, underscores, and dashes. Unknown fields are errors. Unsupported operation kinds receive a distinct diagnostic.
+
+## Limits and load scope
+
+The parser caps input size, nesting, and node count. The validator estimates expected downstream call multiplicity for branch, mixture, and count distributions. Retry and hedge use conservative multiplicities. The resulting offered load must fit the dependency's declared evidence range. This check does not model arrival bursts, queueing, or latency composition.
+
+## Compatibility
+
+Treat field names and enum spellings as public API. Bump the schema version for incompatible changes and retain valid and invalid fixtures for every supported operation.

@@ -11,3 +11,16 @@ Twenty all-of calls with p=.005: independence is 1-.995^20≈9.54%; unrestricted
 ## Acceptance and status
 
 LP mass variables are nonnegative, sum to one, match justified marginals and optimize miss probability. Exponential state growth requires caps, solver verification and conservative fallback.
+
+
+## Dependence tiers
+
+Independent composition is valid only when the model explicitly justifies independence for the relevant variables. A resource-group model can represent a shared latent slowdown, but its parameter range and conditional-independence assumptions require evidence. The unrestricted tier uses only justified marginals and computes conservative bounds.
+
+## Bounds and interpretation
+
+For events with marginal probabilities `p_i`, the union probability is at least `max(p_i)` and at most `min(1, sum(p_i))`. These bounds may be wide, which is useful information about missing dependence evidence. A tighter bound requires additional constraints supported by measurements or a defensible system model.
+
+## Implementation requirements
+
+Preserve shared branch conditions and group identity through IR lowering. Do not independently combine calls merely because they have different names. Solver limits, numerical error, and missing constraints must lead to an inconclusive outcome. M1 stores some structural metadata but implements none of these probability bounds.

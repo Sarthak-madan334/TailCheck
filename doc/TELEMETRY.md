@@ -11,3 +11,16 @@ Sanitize attributes; avoid secrets/payloads and raw span export by default. Dete
 ## Acceptance and status
 
 Test malformed/oversize payloads, cardinality, secrets, sanitization and drift. Require user action to write candidates.
+
+
+## Data flow
+
+A later importer may convert selected local spans into contract candidates. It should map service identity, workload, deployment, timestamps, duration, status, and observed load while preserving sampling and source provenance. Generated candidates should be reviewable before entering version control.
+
+## Privacy and quality
+
+Trace data can contain identifiers, secrets, or sensitive payload attributes. Minimize fields, redact sensitive values, bound input size and cardinality, and avoid raw trace export by default. Sampling, clock skew, missing spans, aggregation, and traffic drift can bias tail estimates.
+
+## Evidence policy
+
+Telemetry does not automatically become a valid latency contract. Retain the measurement window and load range, expose uncertainty, and identify stale or mismatched evidence. Telemetry import is a later milestone and is absent from M1.

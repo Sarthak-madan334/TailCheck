@@ -11,3 +11,16 @@ M1 parser/golden cases; M2 exact tiny-model oracle; M3 bound and LP cases; M4 Gi
 ## Acceptance and status
 
 Requirements are proposed, not met. Map changes and evidence to stable IDs.
+
+
+## Functional requirements
+
+The tool must parse a versioned schema, preserve operation ordering and multiplicity, retain outcome labels and shared conditions, and tie dependency evidence to a workload and load range. It must distinguish invalid input from unsupported behavior. Diagnostics need stable codes and paths, and CLI exit behavior must be deterministic.
+
+## Safety and correctness requirements
+
+The tool must cap input size, parser depth, graph size, and future solver state. It must never execute analyzed source. Missing or mismatched evidence cannot produce a passing guarantee. Any probabilistic verdict must be sound under declared assumptions and verified against independent small-model cases.
+
+## Milestone mapping
+
+M1 implements schema, IR, contract checks, load-range checks, CLI validation, fixtures, and baseline CI. Probability composition and dependence bounds arrive later. Git comparison, Python parsing, replay, telemetry, and repair remain out of M1 scope.

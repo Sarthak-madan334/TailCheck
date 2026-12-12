@@ -11,3 +11,14 @@ Gates: M1 schema/oracle started; M2 exact small cases; M3 sound tiers/fallback; 
 ## Acceptance and status
 
 Independent validation begins M1–M3 and continues through M4.
+
+
+## Milestone gates
+
+M1 establishes typed operations, contracts, parser behavior, resource limits, and CI. M2 adds probability composition and exact small-model comparisons. M3 adds dependence tiers and robust bounds with conservative fallback. M4 adds Git comparison, usable CI output, and an independently checked demonstration. Each gate requires documented evidence, not just code completion.
+
+M5 explores restricted Python parsing and deterministic replay. M6 studies telemetry ingestion and queue estimates against an independent simulator. M7 evaluates repairs and inverse questions with semantic preconditions. These later stages depend on correct load and outcome semantics from earlier milestones.
+
+## Planning rule
+
+No calendar estimate is implied. A milestone is complete only when its tests, documentation, failure behavior, and independent checks meet the stated acceptance criteria. Unsupported or inconclusive cases must remain visible in every release.

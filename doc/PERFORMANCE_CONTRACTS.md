@@ -11,3 +11,16 @@ Use discrete duration/outcome PMFs preserving failures, retryable errors, timeou
 ## Acceptance and status
 
 Loop counts are distributions and may depend on shared state. Telemetry samples can be biased; sample count alone does not certify a tail.
+
+
+## Evidence fields
+
+A dependency contract ties an outcome-labelled duration distribution to a workload, a reference load, a validated load range, a resource group, a provenance source, and measurement metadata. The observed measurement range must contain the reference load and fit the declared contract range. Empirical contracts require a positive sample count. Synthetic contracts should remain visibly labelled.
+
+## Load changes
+
+A new call, retry, or hedge can change downstream offered load. TailCheck estimates structural multiplicity and checks that the resulting load remains inside the evidence range. If it falls outside that range, the input is rejected as unsupported by the evidence rather than extrapolated silently.
+
+## Evidence quality
+
+Sample count alone does not prove tail accuracy. Window length, traffic representativeness, deployment identity, instrumentation bias, expiry, and uncertainty matter. M1 records several of these fields but does not judge freshness or statistical confidence.

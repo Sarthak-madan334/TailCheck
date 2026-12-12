@@ -11,3 +11,16 @@ Initial Python is narrow; dynamic dispatch, broad framework injection, callbacks
 ## Acceptance and status
 
 Stale contracts can cause false confidence; conservative bounds can over-warn. Every report states assumptions and unsupported reasons.
+
+
+## What M1 establishes
+
+M1 checks configuration structure, IDs, references, probability totals, selected metadata invariants, parser limits, graph integrity, and whether an estimated offered load falls in a declared evidence range. The calculation uses operation structure and does not establish that real traffic follows that estimate.
+
+## What remains unknown
+
+The implementation does not compose latency distributions, calculate deadline-miss probability, prove an SLO, estimate statistical confidence, infer dependence, model queues, parse application code, compare Git revisions, or repair code. Synthetic evidence is not production evidence. Correct input can still encode inaccurate assumptions or stale measurements.
+
+## Reporting rule
+
+Every later result must state workload, load range, deployment, provenance, dependence tier, unsupported constructs, and any numerical or solver limits. An interval that straddles the budget is inconclusive. Absence of evidence must never become zero risk.
