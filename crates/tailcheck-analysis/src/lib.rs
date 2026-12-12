@@ -47,15 +47,15 @@ impl Pmf {
         }}
         Self::new(merged.into_iter().map(|((duration_ms,outcome),probability)|Mass{duration_ms,outcome,probability}).collect())
     }
-    pub fn deadline_miss(&self, deadline_ms:u64)->ProbabilityBounds {
+    pub fn estimated_deadline_miss(&self, deadline_ms:u64)->ProbabilityBounds {
         self.probability_for(|m| m.duration_ms>deadline_ms || m.outcome!=Outcome::Success)
     }
     /// Bounds for latency beyond the deadline, independent of endpoint outcome.
-    pub fn latency_miss(&self, deadline_ms:u64)->ProbabilityBounds {
+    pub fn estimated_latency_miss(&self, deadline_ms:u64)->ProbabilityBounds {
         self.probability_for(|m| m.duration_ms>deadline_ms)
     }
     /// Bounds for an unsuccessful endpoint outcome, independent of latency.
-    pub fn unsuccessful(&self)->ProbabilityBounds {
+    pub fn estimated_unsuccessful(&self)->ProbabilityBounds {
         self.probability_for(|m| m.outcome!=Outcome::Success)
     }
     fn probability_for(&self, event:impl Fn(&Mass)->bool)->ProbabilityBounds {
@@ -83,7 +83,9 @@ pub fn evaluate_endpoint(
     let mut operations = 0usize;
     let mut conditions = BTreeSet::new();
     let pmf = evaluate_node(root, graph, contracts, limits, 0, &mut operations, &mut conditions)?;
-    let bounds = pmf.deadline_miss(endpoint.deadline_ms);
+    // The composition uses f64 arithmetic without a certified error enclosure. Until the
+    // proof-grade backend lands, expose only the universally sound probability interval.
+    let bounds = ProbabilityBounds { lower: 0.0, upper: 1.0 };
     Ok((pmf, bounds))
 }
 
@@ -221,7 +223,7 @@ fn next_down(x:f64)->f64 { if x.is_nan()||x==f64::NEG_INFINITY{return x} if x==0
  }
  #[test] fn refuses_implicit_independence(){let p=pmf(vec![Mass{duration_ms:1,outcome:Outcome::Success,probability:1.0}]);assert_eq!(p.compose(&p,Completion::Sequential,None,Limits::default()),Err(AnalysisError::MissingIndependenceAssertion));}
  #[test] fn mass_and_support_are_checked(){assert!(matches!(Pmf::new(vec![Mass{duration_ms:1,outcome:Outcome::Success,probability:0.8}]),Err(AnalysisError::InvalidMass(_))));let p=pmf(vec![Mass{duration_ms:1,outcome:Outcome::Success,probability:1.0}]);assert!(matches!(p.compose(&p,Completion::Sequential,Some(Dependence::Independent),Limits{max_support:0,max_intermediate:10,max_operations:10,max_work:4}),Err(AnalysisError::SupportLimit{..})));}
- #[test] fn deadline_boundary_is_not_a_miss(){let p=pmf(vec![Mass{duration_ms:5,outcome:Outcome::Success,probability:1.0}]);assert!(p.deadline_miss(5).upper<1e-12);}
+ #[test] fn deadline_boundary_is_not_a_miss(){let p=pmf(vec![Mass{duration_ms:5,outcome:Outcome::Success,probability:1.0}]);assert!(p.estimated_deadline_miss(5).upper<1e-12);}
  #[test] fn count_distribution_is_mixed_across_each_count(){
   let child=pmf(vec![Mass{duration_ms:10,outcome:Outcome::Success,probability:1.0}]);
   let once=repeat_pmf(child.clone(),1,RepeatMode::Serial,Limits::default()).unwrap();
@@ -259,14 +261,14 @@ fn next_down(x:f64)->f64 { if x.is_nan()||x==f64::NEG_INFINITY{return x} if x==0
   let yes=pmf(vec![Mass{duration_ms:1,outcome:Outcome::Success,probability:1.0}]);
   let no=pmf(vec![Mass{duration_ms:2,outcome:Outcome::Success,probability:1.0}]);
   let one=mix_pmfs(vec![(0.5,yes.clone()),(0.5,no.clone())],Limits::default()).unwrap();
-  assert!((one.deadline_miss(1).upper-0.5).abs()<1e-12);
+  assert!((one.estimated_deadline_miss(1).upper-0.5).abs()<1e-12);
   let nested=Operation::Branch{condition:condition.clone(),probability_yes:0.5,yes:NodeId::new("y").unwrap(),no:NodeId::new("n").unwrap()};
   assert!(matches!(nested,Operation::Branch{..}));
  }
  #[test] fn probability_bound_components_are_separate(){
   let p=pmf(vec![Mass{duration_ms:9,outcome:Outcome.Success,probability:0.4},Mass{duration_ms:2,outcome:Outcome.RetryableError,probability:0.6}]);
-  assert!(p.latency_miss(5).lower<=0.4&&p.latency_miss(5).upper>=0.4);
-  assert!(p.unsuccessful().lower<=0.6&&p.unsuccessful().upper>=0.6);
+  assert!(p.estimated_latency_miss(5).lower<=0.4&&p.latency_miss(5).upper>=0.4);
+  assert!(p.estimated_unsuccessful().lower<=0.6&&p.unsuccessful().upper>=0.6);
  }
  #[test] fn deterministic_small_parallel_cases_are_sound(){
   for t1 in 0..4u64 { for t2 in 0..4u64 {
@@ -274,7 +276,7 @@ fn next_down(x:f64)->f64 { if x.is_nan()||x==f64::NEG_INFINITY{return x} if x==0
    let right=pmf(vec![Mass{duration_ms:t2,outcome:Outcome.Success,probability:1.0}]);
    let composed=left.compose(&right,Completion::ParallelAll,Some(Dependence::Independent),Limits::default()).unwrap();
    let exact=if t1.max(t2)>2{1.0}else{0.0};
-   let bounds=composed.deadline_miss(2);
+   let bounds=composed.estimated_deadline_miss(2);
    assert!(bounds.lower<=exact&&exact<=bounds.upper);
   }}
  }
@@ -289,7 +291,7 @@ fn next_down(x:f64)->f64 { if x.is_nan()||x==f64::NEG_INFINITY{return x} if x==0
     if ta+tb>10 || oa!=Outcome::Success || ob!=Outcome::Success { exact+=pa*pb; }
    }
   }
-  let bound=analyzed.deadline_miss(10);
+  let bound=analyzed.estimated_deadline_miss(10);
   assert!(bound.lower<=exact&&exact<=bound.upper);
  }
 }
