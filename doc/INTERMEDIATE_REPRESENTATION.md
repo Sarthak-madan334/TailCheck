@@ -24,3 +24,7 @@ Repeats retain fixed, finite-distribution, or bounded-unknown counts and a seria
 ## Evolution
 
 Adding a variant requires updating serde behavior, child traversal, graph edge construction, load accounting, validation, and fixtures. Do not add analysis assumptions to the language-neutral IR unless every frontend can express them consistently.
+
+## M2 analysis output
+
+M2 retains the same IR and evaluates each endpoint root into an outcome-labelled finite PMF. The CLI reports a lower and upper miss probability, the configured endpoint budget, verdict, and assumptions. Independence must be asserted by the user with `--assume-independent`; a missing assertion is inconclusive. M3 correlation tiers are not inferred from resource-group IDs.
