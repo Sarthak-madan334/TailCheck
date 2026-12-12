@@ -39,3 +39,8 @@ Sequential nodes execute children in order and stop on the first non-success res
 A timeout maps slow completion to a timeout at its deadline. Continuing timeout work is unsupported. Continuing hedge work is unsupported. Branch weights mix the selected arm probabilities. Repeated use of the same named condition is unsupported because the schema does not provide a joint condition law. Bounded unknown repeat counts are unsupported; finite distributions are integrated point by point. Zero probability arms are valid but contribute no mass. All supports and probability totals are validated at every PMF boundary. Analysis work and support caps fail closed.
 
 M2 separately reports latency-tail and unsuccessful-outcome probabilities. Its current floating-point widening is an engineering allowance, not a certified directed-rounding proof; verdicts therefore describe the implemented model and must not be represented as a formal guarantee. A sound proof-grade arithmetic backend and dependence bounds remain later work.
+
+
+## Certified-bound status
+
+The current composer uses finite floating-point PMFs and exposes estimated helper calculations for tests and diagnostics. Those values do not constitute proof-grade bounds. Endpoint evaluation therefore returns the universally sound interval `[0, 1]`, and the CLI verdict is `INCONCLUSIVE`. No estimated result may produce PASS or FAIL. Proof-grade outward rounding is required before those verdicts can be enabled.
