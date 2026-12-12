@@ -5,6 +5,7 @@ members = [
   "crates/tailcheck-contracts",
   "crates/tailcheck-dsl",
   "crates/tailcheck-cli",
+  "crates/tailcheck-analysis",
 ]
 
 [workspace.package]
