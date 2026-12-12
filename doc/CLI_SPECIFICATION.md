@@ -26,3 +26,8 @@ Treat JSON keys, diagnostic codes, and exit values as interfaces. Add fields com
 ## M2 analyze command
 
 Run `tailcheck analyze --config tailcheck.toml --assume-independent` to opt into the current independent execution model. Without that flag, results requiring joint composition are `INCONCLUSIVE`. Analysis limits can be set with `--max-support`, `--max-intermediate`, `--max-operations`, and `--max-work`; reaching a limit produces an inconclusive diagnostic. JSON output sets `analysis_performed: true` and includes per endpoint `lower`, `upper`, `budget`, `verdict`, `latency_miss_lower/upper`, `unsuccessful_lower/upper`, `assumptions`, and `diagnostics`. Bounds are numerical engineering intervals, not formal proof certificates; this limitation forbids interpreting them as verified guarantees. Exit codes: 0 all endpoints pass or validation succeeded; 1 at least one endpoint fails; 2 inconclusive analysis; 3 invalid input/configuration or I/O; 4 unsupported model semantics. Validation always leaves `analysis_performed: false`.
+
+
+## Numeric verdict safety correction
+
+Because the current floating-point composer does not provide a certified error enclosure, the CLI reports the safe universal interval `[0, 1]` for miss probability and returns `INCONCLUSIVE` for supported analyses. Estimated PMF calculations are not used as guaranteed bounds. PASS and FAIL remain reserved until proof-grade arithmetic establishes sound upper/lower bounds. Therefore exit code 1 is reserved and is not currently produced by a supported endpoint analysis.
