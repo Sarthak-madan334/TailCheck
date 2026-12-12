@@ -1,0 +1,3 @@
+use std::{fs,path::Path};
+#[test]fn all_valid_examples_parse(){let dir=Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/valid");for entry in fs::read_dir(dir).unwrap(){let path=entry.unwrap().path();let input=fs::read_to_string(&path).unwrap();assert!(tailcheck_dsl::parse_str(&input).is_ok(),"{}",path.display());}}
+#[test]fn invalid_examples_are_rejected_with_diagnostics(){let dir=Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/invalid");for entry in fs::read_dir(dir).unwrap(){let path=entry.unwrap().path();let input=fs::read_to_string(&path).unwrap();assert!(tailcheck_dsl::parse_str(&input).is_err(),"{}",path.display());}}

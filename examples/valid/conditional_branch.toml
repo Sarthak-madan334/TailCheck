@@ -1,0 +1,43 @@
+schema_version = 1
+
+[workloads.checkout]
+load_rps = 100.0
+background_rps = 0.0
+deployment = "demo-v1"
+traffic_class = "checkout"
+
+[resource_groups.catalog]
+name = "catalog database"
+
+[resource_groups.risk]
+name = "risk service"
+
+[dependencies.product]
+workload = "checkout"
+load_rps = 100.0
+load_range = { min_rps = 0.0, max_rps = 100000.0 }
+resource_group = "catalog"
+provenance = { kind = "synthetic", source = "illustrative fixture" }
+measurement = { window = "synthetic fixture", sample_count = 0, observed_load = { min_rps = 0.0, max_rps = 100000.0 } }
+outcomes = [[40, 0.995, "success"], [250, 0.005, "success"]]
+
+[dependencies.risk_check]
+workload = "checkout"
+load_rps = 100.0
+load_range = { min_rps = 0.0, max_rps = 100000.0 }
+resource_group = "risk"
+provenance = { kind = "synthetic", source = "illustrative fixture" }
+measurement = { window = "synthetic fixture", sample_count = 0, observed_load = { min_rps = 0.0, max_rps = 100000.0 } }
+outcomes = [[30, 0.98, "success"], [250, 0.02, "success"]]
+
+[endpoints.checkout]
+workload = "checkout"
+deadline_ms = 200
+max_miss_probability = 0.01
+
+[[endpoints.checkout.operations]]
+kind = "branch"
+condition = "cart_has_coupon"
+probability_yes = 0.2
+yes = { kind = "call", contract = "risk_check" }
+no = { kind = "call", contract = "product" }

@@ -1,13 +1,5 @@
-# Correctness and independent evidence
+# M1 testing strategy
 
-## Scope
+M1 includes unit tests for identifiers and graph cycles, probability normalization, DSL lowering and strict schema behavior, and CLI initialization. Integration fixtures cover the supported operation patterns and invalid configurations. Property tests exercise identifier serialization and path-like identifier rejection. CI runs format, compile, lint, test, and documentation checks across three operating systems.
 
-Unit/golden/integration tests, exhaustive tiny-model oracle, property-based invariants, numerical boundary tests, parser unsupported cases, deterministic replay and adversarial/fuzz tests. Invariants: PMF mass one, CDF monotone, sound bounds contain exact risk, outcomes preserved, unsupported never PASS.
-
-## Design
-
-Independent simulator must share no analyzer lowering, PMF composition or verifier. Test load mismatch, solver failure, resource limits, malicious paths and telemetry secrets. Any bound violation blocks guarantee claims; abstentions counted separately.
-
-## Acceptance and status
-
-undefined
+These tests are authored but have not run in the current environment because the Rust toolchain is missing. Their presence is not evidence of passing results. The required verification procedure is recorded in [M1 implementation report](M1_IMPLEMENTATION_REPORT.md).

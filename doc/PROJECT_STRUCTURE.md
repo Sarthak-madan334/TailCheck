@@ -1,13 +1,14 @@
-# Incremental Cargo workspace
+# M1 workspace structure
 
-## Scope
+The repository is a Cargo workspace, with dependency flow from the CLI and DSL into domain crates:
 
-Proposed crates: CLI, IR, DSL, contracts, math, verifier, diff; later Python, replay, telemetry, repair. Add examples, tests, benchmarks and GitHub Actions. Independent ground-truth simulator is isolated.
+| Crate | M1 responsibility |
+|---|---|
+| `tailcheck-ir` | Typed identifiers, source span, operation nodes, edges, graph checks |
+| `tailcheck-contracts` | Workload, load-scoped dependency distributions, evidence metadata, endpoint SLO inputs |
+| `tailcheck-dsl` | Strict TOML parsing, semantic checks, load estimate, IR lowering |
+| `tailcheck-cli` | `init` and `validate` commands, text/JSON output and exit codes |
 
-## Design
+Fixtures live in `examples/valid` and `examples/invalid`; unit and integration tests live beside each crate. CI configuration is in `.github/workflows/ci.yml`. Later analysis, Git integration, Python, telemetry, simulation, and repair crates are intentionally outside M1.
 
-Create only necessary crates per milestone. Dependency direction flows downward: verifier uses IR/contracts/math; math never depends on verifier. Unit tests near modules, integration fixtures at workspace level. MSRV remains open.
-
-## Acceptance and status
-
-undefined
+The implementation remains unverified until the Rust CI workflow passes. See [M1 implementation report](M1_IMPLEMENTATION_REPORT.md).

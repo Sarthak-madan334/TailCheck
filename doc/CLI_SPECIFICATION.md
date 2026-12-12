@@ -1,13 +1,8 @@
-# Planned CLI
+# CLI specification: M1 implementation
 
-## Scope
+`tailcheck --help` and `tailcheck --version` are provided by Clap. Commands:
 
-Commands: init, validate, scan, diff, explain; replay M5; calibrate M6; benchmark. Text output includes endpoint, verdict, interval, budget, load match, evidence tier, assumptions and spans. JSON is schema-versioned.
+- `tailcheck init [--path FILE] [--force]`: create a starter TOML file; existing files are preserved unless `--force` is specified.
+- `tailcheck validate [--config FILE]`: parse schema v1, validate contracts and operation graph, estimate offered dependency loads, and emit text by default or JSON with global `--format json`.
 
-## Design
-
-Exit codes: 0 PASS, 1 FAIL, 2 INCONCLUSIVE, 3 INVALID INPUT, 4 UNSUPPORTED CODE. Aggregate precedence 3>1>4>2>0. CI may block 2/4 but cannot relabel them.
-
-## Acceptance and status
-
-Commands and install steps are not implemented. Freeze exact schema/options with integration fixtures before release.
+Exit codes: 0 valid/success; 3 input, validation, or I/O failure; 4 unsupported schema operation. Output sets `analysis_performed=false`; successful text explicitly says validation is not SLO compliance evidence. No SLO pass/fail exit codes exist in M1.

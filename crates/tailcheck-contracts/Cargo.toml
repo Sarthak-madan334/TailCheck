@@ -1,0 +1,13 @@
+[package]
+name = "tailcheck-contracts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+tailcheck-ir = { path = "../tailcheck-ir" }
+
+[lints]
+workspace = true

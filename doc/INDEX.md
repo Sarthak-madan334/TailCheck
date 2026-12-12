@@ -1,6 +1,6 @@
 # Documentation index
 
-Design specifications for the proposed system. Start at [root README](../README.md).
+Design and implementation documents for TailCheck. Start with the [root README](../README.md), then see the [M1 implementation report](M1_IMPLEMENTATION_REPORT.md) for current implementation and verification status.
 
 - [PROJECT VISION](PROJECT_VISION.md)
 - [REQUIREMENTS](REQUIREMENTS.md)

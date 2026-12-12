@@ -1,13 +1,5 @@
-# GitHub Actions proposal
+# CI/CD
 
-## Scope
+The M1 workflow in `.github/workflows/ci.yml` runs on Ubuntu, Windows, and macOS. It checks formatting, compiles all workspace targets, runs Clippy with warnings denied, executes workspace tests, and builds crate documentation. CI success is required before treating M1 as complete.
 
-M4 workflow builds supported targets, runs format/lint/unit/integration/oracle checks, then compares PR base/head. Cache by lockfile/toolchain; pin reviewed action revisions. Least privilege; no write secrets for fork PRs.
-
-## Design
-
-Preserve result exit semantics. Policy decides if INCONCLUSIVE/UNSUPPORTED blocks. Missing base ref is explicit error, not empty diff. Release needs dependency/license/security audit, reproducible tags and checksums.
-
-## Acceptance and status
-
-undefined
+The workflow has been authored but not executed locally; see [M1 implementation report](M1_IMPLEMENTATION_REPORT.md). Release, publishing, and deployment automation are outside M1.

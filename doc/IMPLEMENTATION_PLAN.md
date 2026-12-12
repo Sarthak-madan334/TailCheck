@@ -1,13 +1,17 @@
-# Dependency-ordered backlog
+# M1 implementation plan
 
-## Scope
+## Included
 
-M1 schema/IR, TOML validation, limits and independent oracle. M2 PMFs, composition, counts, retries, timeout and hedge. M3 robust/group bounds, capped LP and verdicts. M4 safe Git, matching/load delta, JSON/CLI, demo/CI and held-out report.
+1. Define typed IR for calls, sequential and parallel groups, repeats, branches, mixtures, retry, timeout, hedge, and explicit unknown operations.
+2. Define load-scoped workload/dependency contracts and outcome-labelled distributions.
+3. Parse strict schema-version-1 TOML, reject unknown fields and unsupported operations, validate references and probability sums, and enforce byte/depth/node limits.
+4. Estimate structural dependency call multiplicity and check the declared offered-load evidence range. The estimate is conservative for retry/hedge and uses expected branch/mixture/count weights; it is not a queueing model or latency-risk result.
+5. Provide `init` and `validate` commands, fixtures, tests, and CI.
 
-## Design
+## Excluded
 
-M5 Python adapter/replay; M6 OTLP/queue; M7 repair/inverse. Every task includes tests, docs and acceptance evidence. Resolve architecture decisions before coding; no fixed dates.
+No latency composition, robust probability bounds, SLO verdict, Git diff, statistical confidence calculation, runtime instrumentation, simulation, telemetry, repair, or Python frontend.
 
-## Acceptance and status
+## Acceptance state
 
-undefined
+Code and fixtures are present, but M1 is not accepted until formatting, compilation, lint, unit/integration/property tests, docs, and CI pass on a Rust 1.85+ toolchain. Current toolchain limitation and checks not run are recorded in [M1 implementation report](M1_IMPLEMENTATION_REPORT.md).

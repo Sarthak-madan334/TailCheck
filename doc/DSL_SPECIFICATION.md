@@ -1,13 +1,9 @@
-# Versioned TOML frontend
+# M1 DSL specification (implemented subset)
 
-## Scope
+Input is strict TOML with `schema_version = 1`. Root tables are `[workloads.<id>]`, `[resource_groups.<id>]`, `[dependencies.<id>]`, and `[endpoints.<id>]`. Unknown fields are rejected. IDs are ASCII letters/digits, underscore, dot, or dash, up to 128 characters.
 
-Top-level schema_version; named workload, endpoint, dependency, resource group and count contracts. Endpoint has workload, deadline and miss budget. Every dependency has workload, total load including background or utilization+capacity, deployment, traffic class, resource group, source and outcomes.
+Workloads require positive `load_rps`, `deployment`, and `traffic_class`; optional `background_rps` defaults to zero. Dependencies require their workload, positive `load_rps`, `[dependencies.<id>.load_range]`, `resource_group`, provenance (`synthetic` or `empirical` with source), measurement window/sample count/observed load, and `outcomes` tuples `[duration_ms, probability, outcome]`. Outcome labels are `success`, `retryable_error`, `terminal_error`, `timeout`, or `cancelled`. Probabilities must be in [0,1] and sum to one. Evidence ranges must contain the contract load and the observed range.
 
-## Design
+Endpoints require workload, positive deadline, max miss probability in [0,1], and one or more `[[endpoints.<id>.operations]]` entries. Operations: `call`, `sequential`, `parallel_all`, `repeat`, `branch`, `mixture`, `retry`, `timeout`, `hedge`. Unknown kinds are rejected as unsupported. `repeat.count` supports fixed, normalized discrete distribution, or bounded unknown. Branch/mixture probabilities are validated. Nested operation fields are strict.
 
-Use explicit kinds for call, sequence, parallel-all, repeat, branch, mixture, retry, timeout and hedge. No implicit independence. Validate normalized PMFs, references, bounds and supported schema version. Invalid input differs from unsupported program behavior.
-
-## Acceptance and status
-
-Canonical schema must define fields/defaults/unknown-key policy before implementation. Positive and negative fixtures for every operation.
+The validator applies default 1 MiB input, 128 nesting-level, and 10,000-node limits. It checks a structural offered-load estimate against each dependency's declared load range. Retry and hedge use conservative call multiplicities; branch, mixture, and distribution counts use expected multiplicity. This does not model queueing, correlated arrivals, actual runtime cancellation, latency composition, or SLO risk. See the [M1 report](M1_IMPLEMENTATION_REPORT.md).
