@@ -15,3 +15,7 @@ No latency composition, robust probability bounds, SLO verdict, Git diff, statis
 ## Acceptance state
 
 Code and fixtures are present, but M1 is not accepted until formatting, compilation, lint, unit/integration/property tests, docs, and CI pass on a Rust 1.85+ toolchain. Current toolchain limitation and checks not run are recorded in [M1 implementation report](M1_IMPLEMENTATION_REPORT.md).
+
+## M2 scope
+
+M2 adds a finite outcome-PMF analysis crate, an explicit independent-execution assumption, operation composition, endpoint bounds, CLI analysis output, an independent small-model oracle, resource caps, and operation-specific tests. M3 dependence bounds and LP solving remain excluded. Do not mark M2 accepted until CI passes and the oracle covers every operation claimed as supported.
