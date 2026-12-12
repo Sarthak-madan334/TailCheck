@@ -28,3 +28,8 @@ Preserve shared branch conditions and group identity through IR lowering. Do not
 ## M2 boundary
 
 M2 supports only explicitly asserted independent execution. The user-facing flag is an assumption and must be included in every result. If absent, multi-node analysis is inconclusive. Resource-group identifiers do not imply conditional independence. Resource-group and unrestricted bounds remain M3 work.
+
+
+## M2 dependency assumption
+
+M2 only composes dependencies after the user passes `--assume-independent`. This is a global modeling assertion; it is not inferred from resource groups. Shared named branch conditions are detected and rejected because an independence assertion over dependency executions does not define a joint law for a reused condition. M3 will add explicit dependence tiers and sound bounds; none are implemented by this branch.
