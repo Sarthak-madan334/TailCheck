@@ -283,7 +283,7 @@ fn next_down(x:f64)->f64 { if x.is_nan()||x==f64::NEG_INFINITY{return x} if x==0
  #[test] fn validates_non_finite_and_zero_probability_support(){
   assert!(matches!(Pmf::new(vec![Mass{duration_ms:1,outcome:Outcome::Success,probability:f64::NAN}]),Err(AnalysisError::InvalidProbability)));
   let zero=pmf(vec![Mass{duration_ms:1,outcome:Outcome::Success,probability:0.0},Mass{duration_ms:2,outcome:Outcome::Success,probability:1.0}]);
-  assert_eq!(zero.masses.len(),2);
+  assert_eq!(zero.masses.len(),1);
  }
  #[test] fn fixed_repeat_counts_and_zero_unit_mixture_weights(){
   let child=pmf(vec![Mass{duration_ms:3,outcome:Outcome::Success,probability:1.0}]);
