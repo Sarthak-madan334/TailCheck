@@ -194,7 +194,7 @@ fn repeat_pmf(child:Pmf,count:u32,mode:RepeatMode,limits:Limits)->Result<Pmf,Ana
 }
 fn mix_pmfs(arms:Vec<(f64,Pmf)>,limits:Limits)->Result<Pmf,AnalysisError>{
     if arms.is_empty(){return Err(AnalysisError::Empty)}let mut sum=0.0;let mut masses=Vec::new();
-    for(weight,pmf)in arms{if !weight.is_finite()||!(0.0..=1.0).contains(&weight){return Err(AnalysisError::InvalidProbability)}sum+=weight;let needed=masses.len().checked_add(pmf.masses.len()).ok_or(AnalysisError::WorkLimit)?;if needed>limits.max_support{return Err(AnalysisError::SupportLimit{needed,limit:limits.max_support})}for m in pmf.masses{masses.push(Mass{probability:m.probability*weight,..m});}}
+    for(weight,pmf)in arms{if !weight.is_finite()||!(0.0..=1.0).contains(&weight){return Err(AnalysisError::InvalidProbability)}sum+=weight;let needed=masses.len().checked_add(pmf.masses.len()).ok_or(AnalysisError::WorkLimit)?;if needed>limits.max_support{return Err(AnalysisError::SupportLimit{needed,limit:limits.max_support})}if needed>limits.max_intermediate{return Err(AnalysisError::SupportLimit{needed,limit:limits.max_intermediate})}if needed>limits.max_work{return Err(AnalysisError::WorkLimit)}for m in pmf.masses{masses.push(Mass{probability:m.probability*weight,..m});}}
     if (sum-1.0).abs()>1e-12{return Err(AnalysisError::InvalidMass(sum))}Pmf::new(masses)
 }
 fn combine_outcome(a:Outcome,b:Outcome)->Outcome {
@@ -279,6 +279,41 @@ fn next_down(x:f64)->f64 { if x.is_nan()||x==f64::NEG_INFINITY{return x} if x==0
    let bounds=composed.estimated_deadline_miss(2);
    assert!(bounds.lower<=exact&&exact<=bounds.upper);
   }}
+ }
+ #[test] fn validates_non_finite_and_zero_probability_support(){
+  assert!(matches!(Pmf::new(vec![Mass{duration_ms:1,outcome:Outcome::Success,probability:f64::NAN}]),Err(AnalysisError::InvalidProbability)));
+  let zero=pmf(vec![Mass{duration_ms:1,outcome:Outcome::Success,probability:0.0},Mass{duration_ms:2,outcome:Outcome::Success,probability:1.0}]);
+  assert_eq!(zero.masses.len(),2);
+ }
+ #[test] fn fixed_repeat_counts_and_zero_unit_mixture_weights(){
+  let child=pmf(vec![Mass{duration_ms:3,outcome:Outcome::Success,probability:1.0}]);
+  assert_eq!(repeat_pmf(child.clone(),0,RepeatMode::Serial,Limits::default()).unwrap().masses[0].duration_ms,0);
+  assert_eq!(repeat_pmf(child.clone(),2,RepeatMode::Serial,Limits::default()).unwrap().masses[0].duration_ms,6);
+  let mixed=mix_pmfs(vec![(0.0,pmf(vec![Mass{duration_ms:99,outcome:Outcome::Success,probability:1.0}])),(1.0,child)],Limits::default()).unwrap();
+  assert!(mixed.masses.iter().all(|m|m.duration_ms==3&&m.probability==1.0));
+  assert!(matches!(mix_pmfs(vec![(0.8,pmf(vec![Mass{duration_ms:1,outcome:Outcome::Success,probability:1.0}]))],Limits::default()),Err(AnalysisError::InvalidMass(_))));
+ }
+ #[test] fn timeout_boundary_and_all_outcome_classes_are_preserved(){
+  let p=pmf(vec![
+   Mass{duration_ms:5,outcome:Outcome::Success,probability:0.2},
+   Mass{duration_ms:6,outcome:Outcome::Success,probability:0.2},
+   Mass{duration_ms:3,outcome:Outcome::RetryableError,probability:0.2},
+   Mass{duration_ms:3,outcome:Outcome::TerminalError,probability:0.2},
+   Mass{duration_ms:3,outcome:Outcome::Cancelled,probability:0.2}]);
+  let timed=Pmf::new(p.masses.into_iter().map(|m|if m.duration_ms>5{Mass{duration_ms:5,outcome:Outcome::Timeout,probability:m.probability}}else{m}).collect()).unwrap();
+  assert!(timed.masses.iter().any(|m|m.duration_ms==5&&m.outcome==Outcome::Success));
+  assert!(timed.masses.iter().any(|m|m.duration_ms==5&&m.outcome==Outcome::Timeout));
+  for outcome in [Outcome::RetryableError,Outcome::TerminalError,Outcome::Cancelled]{assert!(timed.masses.iter().any(|m|m.outcome==outcome));}
+ }
+ #[test] fn retry_exhaustion_returns_final_attempt_and_cancel_is_not_retried(){
+  let cancelled=pmf(vec![Mass{duration_ms:4,outcome:Outcome::Cancelled,probability:1.0}]);
+  let result=retry_pmf(cancelled,3,2,&[Outcome::RetryableError],None,Limits::default()).unwrap();
+  assert_eq!(result.masses[0].duration_ms,4);
+  assert_eq!(result.masses[0].outcome,Outcome::Cancelled);
+  let exhausted=pmf(vec![Mass{duration_ms:2,outcome:Outcome::RetryableError,probability:1.0}]);
+  let result=retry_pmf(exhausted,2,1,&[Outcome::RetryableError],None,Limits::default()).unwrap();
+  assert_eq!(result.masses[0].duration_ms,5);
+  assert_eq!(result.masses[0].outcome,Outcome::RetryableError);
  }
  #[test] fn independent_enumeration_is_an_oracle_for_two_call_sequence(){
   let left=pmf(vec![Mass{duration_ms:4,outcome:Outcome::Success,probability:0.8},Mass{duration_ms:9,outcome:Outcome::Success,probability:0.2}]);
