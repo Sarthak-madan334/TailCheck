@@ -6,7 +6,7 @@ Independent composition only when asserted. Resource-group tier samples latent c
 
 ## Design
 
-Twenty all-of calls with p=.005: independence is 1-.995^20≈9.54%; unrestricted interval [.5%,10%]. Proposal group model q∈[.004,.0045], r=(.005-q)/(1-q), risk=q+(1-q)(1-(1-r)^20), approximately [1.445%,2.381%]. This is conditional, not universal.
+Twenty all-of calls with p=.005: independence is 1-.995^20~9.54%; unrestricted interval [.5%,10%]. Proposal group model q?[.004,.0045], r=(.005-q)/(1-q), risk=q+(1-q)(1-(1-r)^20), approximately [1.445%,2.381%]. This is conditional, not universal.
 
 ## Acceptance and status
 
@@ -24,3 +24,7 @@ For events with marginal probabilities `p_i`, the union probability is at least 
 ## Implementation requirements
 
 Preserve shared branch conditions and group identity through IR lowering. Do not independently combine calls merely because they have different names. Solver limits, numerical error, and missing constraints must lead to an inconclusive outcome. M1 stores some structural metadata but implements none of these probability bounds.
+
+## M2 boundary
+
+M2 supports only explicitly asserted independent execution. The user-facing flag is an assumption and must be included in every result. If absent, multi-node analysis is inconclusive. Resource-group identifiers do not imply conditional independence. Resource-group and unrestricted bounds remain M3 work.
