@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use tailcheck_dsl::{parse_str, parse_str_with_limits, Limits};
+    use tailcheck_dsl::{Limits, parse_str, parse_str_with_limits};
     const VALID: &str = r#"schema_version=1
 [workloads.checkout]
 load_rps=100.0
@@ -66,7 +66,6 @@ contract="product"
             );
         }
         assert!(parse_str(&VALID.replace("0.005", "0.0").replace("0.995", "1.0")).is_ok());
-
     }
     #[test]
     fn retry_rejects_terminal_or_cancelled_trigger() {
@@ -80,7 +79,7 @@ contract="product"
 
 #[cfg(test)]
 mod load_tests {
-    use tailcheck_dsl::{parse_str, parse_str_with_limits, Limits};
+    use tailcheck_dsl::{Limits, parse_str, parse_str_with_limits};
     #[test]
     fn fan_out_load_must_fit_dependency_evidence_range() {
         let input = include_str!("../../../examples/valid/retries.toml")

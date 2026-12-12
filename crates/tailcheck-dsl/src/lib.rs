@@ -795,11 +795,7 @@ fn parse_cancel(s: &str) -> Option<CancelPolicy> {
 
 /// Reject fields that are valid somewhere in the DSL but have no meaning for
 /// this operation. Silently ignoring them makes configuration typos dangerous.
-fn validate_operation_fields(
-    raw: &RawOperation,
-    path: &str,
-    errors: &mut Vec<Diagnostic>,
-) -> bool {
+fn validate_operation_fields(raw: &RawOperation, path: &str, errors: &mut Vec<Diagnostic>) -> bool {
     let allowed: &[&str] = match raw.kind.as_str() {
         "call" => &["contract"],
         "sequential" | "parallel_all" => &["children"],
@@ -846,10 +842,7 @@ fn validate_operation_fields(
             errors.push(diag(
                 "TCDSL_SEMANTIC",
                 format!("{path}.{field}"),
-                format!(
-                    "field {field} is not valid for operation kind {}",
-                    raw.kind
-                ),
+                format!("field {field} is not valid for operation kind {}", raw.kind),
             ));
             invalid = true;
         }
@@ -884,10 +877,7 @@ fn parse_count(
             errors.push(diag(
                 "TCDSL_SEMANTIC",
                 format!("{path}.count.{field}"),
-                format!(
-                    "field {field} is not valid for count kind {}",
-                    raw.kind
-                ),
+                format!("field {field} is not valid for count kind {}", raw.kind),
             ));
             invalid = true;
         }
