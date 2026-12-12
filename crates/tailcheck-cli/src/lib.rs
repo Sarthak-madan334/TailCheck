@@ -44,9 +44,11 @@ traffic_class = "checkout"
 [resource_groups.catalog]
 name = "catalog database"
 
+
 [dependencies.product]
 workload = "checkout"
 load_rps = 100.0
+resource_group = "catalog"
 outcomes = [[40, 0.995, "success"], [250, 0.005, "success"]]
 
 [dependencies.product.load_range]
