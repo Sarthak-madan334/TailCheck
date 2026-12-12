@@ -942,13 +942,13 @@ mod tests {
             mixed
                 .masses
                 .iter()
-                .any(|m| m.duration_ms == 10 && m.probability == 0.25)
+                .any(|m| m.duration_ms == 10 && (m.probability - 0.25).abs() < 1e-12)
         );
         assert!(
             mixed
                 .masses
                 .iter()
-                .any(|m| m.duration_ms == 20 && m.probability == 0.75)
+                .any(|m| m.duration_ms == 20 && (m.probability - 0.75).abs() < 1e-12)
         );
     }
     #[test]
@@ -1181,7 +1181,7 @@ mod tests {
             mixed
                 .masses
                 .iter()
-                .all(|m| m.duration_ms == 3 && m.probability == 1.0)
+                .all(|m| m.duration_ms == 3 && (m.probability - 1.0).abs() < 1e-12)
         );
         assert!(matches!(
             mix_pmfs(
