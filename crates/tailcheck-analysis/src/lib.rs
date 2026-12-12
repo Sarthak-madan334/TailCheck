@@ -458,7 +458,7 @@ fn evaluate_node(
             for (m, bounds) in inner
                 .masses
                 .into_iter()
-                .zip(inner.probability_bounds.into_iter())
+                .zip(inner.probability_bounds)
             {
                 let key = if m.duration_ms > *deadline_ms {
                     (*deadline_ms, Outcome::Timeout)
