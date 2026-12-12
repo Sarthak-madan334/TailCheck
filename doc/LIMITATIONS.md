@@ -24,3 +24,7 @@ The implementation does not compose latency distributions, calculate deadline-mi
 ## Reporting rule
 
 Every later result must state workload, load range, deployment, provenance, dependence tier, unsupported constructs, and any numerical or solver limits. An interval that straddles the budget is inconclusive. Absence of evidence must never become zero risk.
+
+## M2 limits
+
+M2 composes finite supports only under an explicit independence assumption. Bounded unknown repeat counts and operations whose continuing work affects unmodeled downstream load are unsupported. Floating-point bounds use a conservative summation allowance and are not formal proof certificates. M3 is required for correlated dependence bounds and stronger numerical assurance.
