@@ -20,3 +20,8 @@ CI currently formats, compiles, lints, tests, and builds docs on three operating
 ## M2 oracle cases
 
 The analyzer suite compares tiny distributions against direct Cartesian-product enumeration implemented separately from the PMF composer. Include sequence duration sums, parallel maxima, terminal outcomes, retry stopping rules, timeout boundaries, and count mixtures. Every exact reference risk must lie inside the reported interval. Property tests should use bounded support and reproducible proptest seeds.
+
+
+## M2 tests and evidence
+
+The analysis crate has a direct tiny-model enumerator for a two-call sequence and unit tests for sequence/parallel outcomes, deadline equality, finite repeat mixtures, retry stopping, hedge selection, malformed total mass, support/work caps, and explicit independence. CLI tests cover validation versus analysis output and the missing-independence inconclusive status. The reference enumeration is intentionally separate from the composer, but coverage is not yet exhaustive for every operation/outcome combination or property-generated models. Do not describe this suite as full independent oracle coverage until such tests land. CI evidence is recorded by the branch workflow.
