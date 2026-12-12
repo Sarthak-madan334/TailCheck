@@ -31,3 +31,8 @@ M2 composes finite outcome PMFs under explicit independence, including sequence,
 ## M2 status on the probability-composition branch
 
 M2 has an initial discrete outcome-PMF composer, CLI analysis command, resource limits, and focused tests. Its supported composition model requires an explicit independence assertion. The branch does not implement M3 dependence tiers or proof-grade arithmetic, and unsupported joint behaviors remain inconclusive/unsupported. M2 verification status is determined by the latest CI run on `m2-probability-composition`; documentation must not describe this as a formal guarantee.
+
+
+### M2 verification boundary
+
+The branch workflow verifies build, lint, test, and docs on its configured matrix. The analyzer's probability composition is still a non-certified floating-point implementation; endpoint verdicts remain `INCONCLUSIVE` with universal `[0, 1]` bounds. Proof-grade outward-rounded arithmetic and the full independent oracle/property suite are outstanding before M2 can claim PASS/FAIL capability.
