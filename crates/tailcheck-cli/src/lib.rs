@@ -35,7 +35,7 @@ fn analyze(path:PathBuf,independent:bool,limits:Limits,format:Format,out:&mut im
   let dependence=independent.then_some(Dependence::Independent);
   let result=evaluate_endpoint(id,slo,&project.graph,&project.contracts,dependence,limits);
   let row=match result{
-   Ok((pmf,b))=>{let latency=pmf.latency_miss(slo.deadline_ms);let unsuccessful=pmf.unsuccessful();let verdict=if b.upper<=slo.max_miss_probability{"PASS"}else if b.lower>slo.max_miss_probability{"FAIL"}else{"INCONCLUSIVE"};if verdict=="FAIL"{status=status.max(1)}else if verdict=="INCONCLUSIVE"{status=status.max(2)}EndpointResult{endpoint:id.as_str(),verdict,lower:b.lower,upper:b.upper,budget:slo.max_miss_probability,latency_miss_lower:latency.lower,latency_miss_upper:latency.upper,unsuccessful_lower:unsuccessful.lower,unsuccessful_upper:unsuccessful.upper,assumptions:vec!["independent dependency executions"],diagnostics:Vec::new()}},
+   Ok((_pmf,_calculated))=>{status=status.max(2);EndpointResult{endpoint:id.as_str(),verdict:"INCONCLUSIVE",lower:0.0,upper:1.0,budget:slo.max_miss_probability,latency_miss_lower:0.0,latency_miss_upper:1.0,unsuccessful_lower:0.0,unsuccessful_upper:1.0,assumptions:vec!["independent dependency executions"],diagnostics:vec!["proof-grade outward-rounded bounds are not implemented; reported safe intervals are [0, 1]".into()]}},
    Err(e)=>{let unsupported=matches!(&e,tailcheck_analysis::AnalysisError::Unsupported(_));status=status.max(if unsupported{4}else{2});EndpointResult{endpoint:id.as_str(),verdict:if unsupported{"UNSUPPORTED"}else{"INCONCLUSIVE"},lower:0.0,upper:1.0,budget:slo.max_miss_probability,latency_miss_lower:0.0,latency_miss_upper:1.0,unsuccessful_lower:0.0,unsuccessful_upper:1.0,assumptions:if independent{vec!["independent dependency executions"]}else{Vec::new()},diagnostics:vec![format!("{e:?}")]}}
   };results.push(row);
  }
@@ -114,15 +114,17 @@ contract = "product"
   assert!(value["endpoints"][0]["latency_miss_upper"].is_number());
   let _=fs::remove_file(path);
  }
- #[test]fn analysis_runs_when_independence_is_explicit(){
+ #[test]fn analysis_keeps_unverified_arithmetic_inconclusive(){
   let path=std::env::temp_dir().join(format!("tailcheck-analyze-explicit-{}.toml",std::process::id()));
   fs::write(&path,STARTER).unwrap();
   let mut output=Vec::new();
   let code=execute(Args{format:Format::Json,command:Command::Analyze{config:path.clone(),assume_independent:true,max_support:100_000,max_intermediate:100_000,max_operations:100_000,max_work:1_000_000}},&mut output);
-  assert_eq!(code,0);
+  assert_eq!(code,2);
   let value:serde_json::Value=serde_json::from_slice(&output).unwrap();
   assert_eq!(value["analysis_performed"],true);
-  assert_eq!(value["endpoints"][0]["verdict"],"PASS");
+  assert_eq!(value["endpoints"][0]["verdict"],"INCONCLUSIVE");
+  assert_eq!(value["endpoints"][0]["lower"],0.0);
+  assert_eq!(value["endpoints"][0]["upper"],1.0);
   let _=fs::remove_file(path);
  }
 }
