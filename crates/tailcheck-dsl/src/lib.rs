@@ -200,7 +200,7 @@ mod load_tests {
     use super::*;
     #[test]
     fn fan_out_load_must_fit_dependency_evidence_range() {
-        let input = include_str!("../../../examples/valid/parallel_fan_out.toml")
+        let input = include_str!("../../../examples/valid/retries.toml")
             .replace("max_rps = 100000.0", "max_rps = 150.0");
         let errors = parse_str(&input).unwrap_err();
         assert!(errors.iter().any(|d| d.code == "TCDSL_LOAD"));
