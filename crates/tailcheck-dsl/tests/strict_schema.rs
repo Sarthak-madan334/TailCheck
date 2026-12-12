@@ -19,11 +19,16 @@ fn rejects_missing_and_unsupported_schema_versions() {
 
 #[test]
 fn rejects_unknown_fields_and_wrong_field_types() {
-    let unknown = VALID.replace("deployment = \"demo-v1\"", "deployment = \"demo-v1\"\nextra = true");
-    assert!(parse_str(&unknown)
-        .unwrap_err()
-        .iter()
-        .any(|error| error.code == "TCDSL_PARSE"));
+    let unknown = VALID.replace(
+        "deployment = \"demo-v1\"",
+        "deployment = \"demo-v1\"\nextra = true",
+    );
+    assert!(
+        parse_str(&unknown)
+            .unwrap_err()
+            .iter()
+            .any(|error| error.code == "TCDSL_PARSE")
+    );
 
     let wrong_type = VALID.replacen("schema_version = 1", "schema_version = \"1\"", 1);
     assert!(parse_str(&wrong_type).is_err());
@@ -46,16 +51,16 @@ fn rejects_count_fields_that_do_not_match_the_count_kind() {
         "probability = 0.1 }], value = 7 }",
     );
     let errors = parse_str(&input).unwrap_err();
-    assert!(errors
-        .iter()
-        .any(|error| error.path.ends_with("count.value")));
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.path.ends_with("count.value"))
+    );
 }
 
 #[test]
 fn rejects_unknown_operation_kinds() {
     let input = VALID.replace("kind = \"repeat\"", "kind = \"dynamic_repeat\"");
     let errors = parse_str(&input).unwrap_err();
-    assert!(errors
-        .iter()
-        .any(|error| error.code == "TCDSL_UNSUPPORTED"));
+    assert!(errors.iter().any(|error| error.code == "TCDSL_UNSUPPORTED"));
 }
