@@ -48,11 +48,23 @@ impl Pmf {
         Self::new(merged.into_iter().map(|((duration_ms,outcome),probability)|Mass{duration_ms,outcome,probability}).collect())
     }
     pub fn deadline_miss(&self, deadline_ms:u64)->ProbabilityBounds {
-        let mut miss=0.0f64;
-        for m in &self.masses { if m.duration_ms>deadline_ms || m.outcome!=Outcome::Success { miss+=m.probability; } }
-        // A conservative summation allowance grows with the number of represented masses.
+        self.probability_for(|m| m.duration_ms>deadline_ms || m.outcome!=Outcome::Success)
+    }
+    /// Bounds for latency beyond the deadline, independent of endpoint outcome.
+    pub fn latency_miss(&self, deadline_ms:u64)->ProbabilityBounds {
+        self.probability_for(|m| m.duration_ms>deadline_ms)
+    }
+    /// Bounds for an unsuccessful endpoint outcome, independent of latency.
+    pub fn unsuccessful(&self)->ProbabilityBounds {
+        self.probability_for(|m| m.outcome!=Outcome::Success)
+    }
+    fn probability_for(&self, event:impl Fn(&Mass)->bool)->ProbabilityBounds {
+        let mut probability=0.0f64;
+        for mass in &self.masses { if event(mass) { probability+=mass.probability; } }
+        // Outward widening includes rounding in this finite sum; results close to a budget
+        // remain inconclusive rather than being reported as a point-estimate verdict.
         let error=f64::EPSILON*(self.masses.len() as f64+2.0)*4.0;
-        ProbabilityBounds{lower:next_down((miss-error).max(0.0)).max(0.0),upper:next_up((miss+error).min(1.0)).min(1.0)}
+        ProbabilityBounds{lower:next_down((probability-error).max(0.0)).max(0.0),upper:next_up((probability+error).min(1.0)).min(1.0)}
     }
 }
 
