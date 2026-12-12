@@ -28,3 +28,8 @@ Every later result must state workload, load range, deployment, provenance, depe
 ## M2 limits
 
 M2 composes finite supports only under an explicit independence assumption. Bounded unknown repeat counts and operations whose continuing work affects unmodeled downstream load are unsupported. Floating-point bounds use a conservative summation allowance and are not formal proof certificates. M3 is required for correlated dependence bounds and stronger numerical assurance.
+
+
+## M2 analysis limits
+
+M2 currently composes discrete finite supports only under the explicit `--assume-independent` option. Bounded-unknown repeat counts, repeated shared branch-condition names, timeout work that continues after the deadline, and hedges whose losing work continues are unsupported. The CLI exposes support, intermediate-size, operation, and work caps. The current floating-point allowance is not a formally verified outward-rounding implementation; near-budget cases should be treated as inconclusive, and these results are not proof certificates. No queueing, runtime cancellation side effects, or statistical confidence intervals are calculated.
