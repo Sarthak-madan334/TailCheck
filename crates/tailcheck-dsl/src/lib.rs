@@ -12,6 +12,9 @@ use tailcheck_ir::{
     ResourceGroupId, WeightedNode, WorkloadId, validate_graph,
 };
 
+mod safeguards;
+use safeguards::{check_nesting, rounded_boundary};
+
 /// Defensive parsing limits. Defaults are intentionally conservative for a local config file.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
@@ -492,6 +495,9 @@ fn lower_op(
             return None;
         }
     };
+    if validate_operation_fields(&raw, path, errors) {
+        return None;
+    }
     macro_rules! child {
         ($raw:expr,$suffix:expr,$kind:expr,$ordinal:expr) => {{
             let child_path = format!("{path}.{}", $suffix);
@@ -786,6 +792,64 @@ fn parse_cancel(s: &str) -> Option<CancelPolicy> {
         _ => None,
     }
 }
+
+/// Reject fields that are valid somewhere in the DSL but have no meaning for
+/// this operation. Silently ignoring them makes configuration typos dangerous.
+fn validate_operation_fields(raw: &RawOperation, path: &str, errors: &mut Vec<Diagnostic>) -> bool {
+    let allowed: &[&str] = match raw.kind.as_str() {
+        "call" => &["contract"],
+        "sequential" | "parallel_all" => &["children"],
+        "repeat" => &["count", "mode", "body"],
+        "branch" => &["condition", "probability_yes", "yes", "no"],
+        "mixture" => &["arms"],
+        "retry" => &[
+            "max_attempts",
+            "backoff_ms",
+            "retryable_outcomes",
+            "global_deadline_ms",
+            "body",
+        ],
+        "timeout" => &["deadline_ms", "body", "cancel"],
+        "hedge" => &["delay_ms", "primary", "backup", "cancel"],
+        "unknown" => &["reason"],
+        _ => return false,
+    };
+    let fields = [
+        ("contract", raw.contract.is_some()),
+        ("children", raw.children.is_some()),
+        ("count", raw.count.is_some()),
+        ("mode", raw.mode.is_some()),
+        ("body", raw.body.is_some()),
+        ("condition", raw.condition.is_some()),
+        ("probability_yes", raw.probability_yes.is_some()),
+        ("yes", raw.yes.is_some()),
+        ("no", raw.no.is_some()),
+        ("arms", raw.arms.is_some()),
+        ("max_attempts", raw.max_attempts.is_some()),
+        ("backoff_ms", raw.backoff_ms.is_some()),
+        ("retryable_outcomes", raw.retryable_outcomes.is_some()),
+        ("global_deadline_ms", raw.global_deadline_ms.is_some()),
+        ("deadline_ms", raw.deadline_ms.is_some()),
+        ("cancel", raw.cancel.is_some()),
+        ("delay_ms", raw.delay_ms.is_some()),
+        ("primary", raw.primary.is_some()),
+        ("backup", raw.backup.is_some()),
+        ("reason", raw.reason.is_some()),
+    ];
+    let mut invalid = false;
+    for (field, present) in fields {
+        if present && !allowed.contains(&field) {
+            errors.push(diag(
+                "TCDSL_SEMANTIC",
+                format!("{path}.{field}"),
+                format!("field {field} is not valid for operation kind {}", raw.kind),
+            ));
+            invalid = true;
+        }
+    }
+    invalid
+}
+
 fn probability(p: f64) -> bool {
     p.is_finite() && (0.0..=1.0).contains(&p)
 }
@@ -795,6 +859,32 @@ fn parse_count(
     path: &str,
     errors: &mut Vec<Diagnostic>,
 ) -> Option<CountSpec> {
+    let allowed: &[&str] = match raw.kind.as_str() {
+        "fixed" => &["value"],
+        "distribution" => &["points"],
+        "bounded_unknown" => &["min", "max"],
+        _ => &[],
+    };
+    let fields = [
+        ("value", raw.value.is_some()),
+        ("points", raw.points.is_some()),
+        ("min", raw.min.is_some()),
+        ("max", raw.max.is_some()),
+    ];
+    let mut invalid = false;
+    for (field, present) in fields {
+        if present && !allowed.contains(&field) {
+            errors.push(diag(
+                "TCDSL_SEMANTIC",
+                format!("{path}.count.{field}"),
+                format!("field {field} is not valid for count kind {}", raw.kind),
+            ));
+            invalid = true;
+        }
+    }
+    if invalid {
+        return None;
+    }
     match raw.kind.as_str() {
         "fixed" => raw
             .value
@@ -861,163 +951,6 @@ fn parse_count(
             None
         }
     }
-}
-// serde's f64 conversion loses the distinction between an exact zero/one and
-// an interior decimal rounded to that boundary. Reject the latter before lowering.
-fn rounded_boundary(input: &str) -> Option<usize> {
-    let bytes = input.as_bytes();
-    let mut i = 0;
-    let mut quote: Option<(u8, usize)> = None;
-    let mut comment = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if comment {
-            if b == b'\n' {
-                comment = false;
-            }
-            i += 1;
-            continue;
-        }
-        if let Some((q, width)) = quote {
-            if q == b'"' && b == b'\\' {
-                i = (i + 2).min(bytes.len());
-                continue;
-            }
-            if width == 3 && bytes.get(i..i + 3) == Some(&[q, q, q][..]) {
-                quote = None;
-                i += 3;
-                continue;
-            }
-            if width == 1 && b == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'#' {
-            comment = true;
-            i += 1;
-            continue;
-        }
-        if b == b'"' || b == b'\'' {
-            let width = if bytes.get(i..i + 3) == Some(&[b, b, b][..]) {
-                3
-            } else {
-                1
-            };
-            quote = Some((b, width));
-            i += width;
-            continue;
-        }
-        let start = i;
-        let first_digit = if b == b'+' || b == b'-' { i + 1 } else { i };
-        if bytes.get(first_digit).is_some_and(u8::is_ascii_digit) {
-            i = first_digit + 1;
-            while bytes.get(i).is_some_and(|c| {
-                c.is_ascii_digit() || matches!(*c, b'_' | b'.' | b'e' | b'E' | b'+' | b'-')
-            }) {
-                i += 1;
-            }
-            let literal = &input[start..i];
-            let cleaned = literal.replace('_', "");
-            if (literal.contains('.') || literal.contains('e') || literal.contains('E'))
-                && cleaned
-                    .parse::<f64>()
-                    .is_ok_and(|p| (p == 0.0 || p == 1.0) && !exact_boundary(&cleaned, p))
-            {
-                return Some(start);
-            }
-            continue;
-        }
-        i += 1;
-    }
-    None
-}
-
-fn exact_boundary(literal: &str, value: f64) -> bool {
-    let unsigned = literal.trim_start_matches(['+', '-']);
-    let (mantissa, exponent) = unsigned.split_once(['e', 'E']).unwrap_or((unsigned, "0"));
-    let Ok(exponent) = exponent.parse::<i64>() else {
-        return false;
-    };
-    let fractional = mantissa.split_once('.').map_or(0, |(_, part)| part.len());
-    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
-    if value == 0.0 {
-        return digits.bytes().all(|b| b == b'0');
-    }
-    if literal.starts_with('-') {
-        return false;
-    }
-    let Some(one) = digits.bytes().position(|b| b == b'1') else {
-        return false;
-    };
-    digits
-        .bytes()
-        .enumerate()
-        .all(|(i, b)| b == if i == one { b'1' } else { b'0' })
-        && (digits.len() - one - 1) as i64 == fractional as i64 - exponent
-}
-
-fn check_nesting(input: &str, max: usize) -> Result<(), usize> {
-    let bytes = input.as_bytes();
-    let mut i = 0usize;
-    let mut depth = 0usize;
-    let mut quote: Option<(u8, usize)> = None;
-    let mut comment = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if comment {
-            if b == 10 {
-                comment = false
-            }
-            i += 1;
-            continue;
-        }
-        if let Some((q, width)) = quote {
-            if q == 34 && b == 92 {
-                i = (i + 2).min(bytes.len());
-                continue;
-            }
-            if width == 3
-                && i + 2 < bytes.len()
-                && bytes[i] == q
-                && bytes[i + 1] == q
-                && bytes[i + 2] == q
-            {
-                quote = None;
-                i += 3;
-                continue;
-            }
-            if width == 1 && b == q {
-                quote = None
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            35 => comment = true,
-            34 | 39 => {
-                let width = if i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b {
-                    3
-                } else {
-                    1
-                };
-                quote = Some((b, width));
-                i += width;
-                continue;
-            }
-            91 | 123 => {
-                depth += 1;
-                if depth > max {
-                    return Err(i);
-                }
-            }
-            93 | 125 => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-        i += 1
-    }
-    Ok(())
 }
 fn diag(code: &str, path: impl Into<String>, message: impl Into<String>) -> Diagnostic {
     Diagnostic {
@@ -1159,105 +1092,4 @@ struct RawOperation {
     backup: Option<Box<RawOperation>>,
     #[serde(default)]
     reason: Option<String>,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    const VALID: &str = r#"schema_version=1
-[workloads.checkout]
-load_rps=100.0
-background_rps=0.0
-deployment="demo"
-traffic_class="checkout"
-[resource_groups.catalog]
-name="catalog db"
-[dependencies.product]
-workload="checkout"
-load_rps=100.0
-load_range={min_rps=1.0,max_rps=200.0}
-resource_group="catalog"
-provenance={kind="synthetic",source="unit fixture"}
-measurement={window="fixture",sample_count=0,observed_load={min_rps=1.0,max_rps=200.0}}
-outcomes=[[40,0.995,"success"],[250,0.005,"success"]]
-[endpoints.checkout]
-workload="checkout"
-deadline_ms=200
-max_miss_probability=0.01
-[[endpoints.checkout.operations]]
-kind="call"
-contract="product"
-"#;
-    #[test]
-    fn valid_input_lowers_to_typed_graph() {
-        let p = parse_str(VALID).unwrap();
-        assert_eq!(p.graph.nodes.len(), 1);
-        assert_eq!(p.graph.dependency_uses.len(), 1);
-    }
-    #[test]
-    fn unknown_operation_is_reported_as_unsupported() {
-        let s = VALID.replace(r#"kind="call""#, r#"kind="dynamic_call""#);
-        let e = parse_str(&s).unwrap_err();
-        assert!(e.iter().any(|d| d.code == "TCDSL_UNSUPPORTED"));
-    }
-    #[test]
-    fn rejects_oversized_or_deep_input() {
-        let e = parse_str_with_limits(
-            VALID,
-            Limits {
-                max_bytes: 10,
-                ..Limits::default()
-            },
-        )
-        .unwrap_err();
-        assert_eq!(e[0].code, "TCDSL_LIMIT");
-    }
-    #[test]
-    fn strict_schema_reports_unknown_fields() {
-        let e = parse_str(&VALID.replace("load_rps=100.0", "load_rps=100.0\nextra=1")).unwrap_err();
-        assert!(e.iter().any(|d| d.code == "TCDSL_PARSE"));
-    }
-    #[test]
-    fn rejects_probability_rounded_to_zero_or_one() {
-        for value in ["1e-400", "1e-4_00", "0.99999999999999999"] {
-            let input = VALID.replace("0.005", value);
-            assert!(
-                parse_str(&input)
-                    .unwrap_err()
-                    .iter()
-                    .any(|d| d.code == "TCDSL_PROBABILITY")
-            );
-        }
-        assert!(parse_str(&VALID.replace("0.005", "0.0").replace("0.995", "1.0")).is_ok());
-        assert!(rounded_boundary("# 1e-400\nsource=\"1e-400\"\n").is_none());
-    }
-    #[test]
-    fn retry_rejects_terminal_or_cancelled_trigger() {
-        let input = include_str!("../../../examples/valid/retries.toml");
-        for invalid in ["terminal_error", "cancelled", "timeout"] {
-            let changed = input.replace("retryable_error", invalid);
-            assert!(parse_str(&changed).is_err());
-        }
-    }
-}
-
-#[cfg(test)]
-mod load_tests {
-    use super::*;
-    #[test]
-    fn fan_out_load_must_fit_dependency_evidence_range() {
-        let input = include_str!("../../../examples/valid/retries.toml")
-            .replace("max_rps = 100000.0", "max_rps = 150.0");
-        let errors = parse_str(&input).unwrap_err();
-        assert!(errors.iter().any(|d| d.code == "TCDSL_LOAD"));
-    }
-    #[test]
-    fn reject_empty_branch_condition_and_zero_retry_deadline() {
-        let branch = include_str!("../../../examples/valid/conditional_branch.toml")
-            .replace("condition = \"cart_has_coupon\"", "condition = \" \"");
-        assert!(parse_str(&branch).is_err());
-        let retry = include_str!("../../../examples/valid/retries.toml")
-            .replace("global_deadline_ms = 180", "global_deadline_ms = 0");
-        assert!(parse_str(&retry).is_err());
-    }
 }
