@@ -33,3 +33,8 @@ M2 composes finite supports only under an explicit independence assumption. Boun
 ## M2 analysis limits
 
 M2 currently composes discrete finite supports only under the explicit `--assume-independent` option. Bounded-unknown repeat counts, repeated shared branch-condition names, timeout work that continues after the deadline, and hedges whose losing work continues are unsupported. The CLI exposes support, intermediate-size, operation, and work caps. The current floating-point allowance is not a formally verified outward-rounding implementation; near-budget cases should be treated as inconclusive, and these results are not proof certificates. No queueing, runtime cancellation side effects, or statistical confidence intervals are calculated.
+
+
+## Verdict limitation
+
+Although the analyzer composes outcome-labelled finite PMFs, its current floating-point error allowance is not a proof-grade enclosure. Endpoint evaluation therefore reports `[0, 1]` and `INCONCLUSIVE` for supported operations. PASS/FAIL are not currently available from M2. This deliberately preserves sound reporting until certified arithmetic is implemented and independently tested.
