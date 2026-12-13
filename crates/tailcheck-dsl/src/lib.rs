@@ -3,9 +3,9 @@
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use tailcheck_contracts::{
-    ContractSet, DeploymentContext, DependencyContract, EndpointSlo, LoadAssumptions,
-    LoadRange, LoadUnit, MeasurementMetadata, OutcomePoint, Provenance, Workload,
-    WorkloadProfile, validate_contracts,
+    ContractSet, DependencyContract, DeploymentContext, EndpointSlo, LoadAssumptions, LoadRange,
+    LoadUnit, MeasurementMetadata, OutcomePoint, Provenance, Workload, WorkloadProfile,
+    validate_contracts,
 };
 use tailcheck_ir::{
     CancelPolicy, CountPoint, CountSpec, DependencyId, DependencyUse, Diagnostic, EdgeKind,
@@ -125,7 +125,10 @@ fn lower(raw: RawProject, limits: Limits) -> Result<ValidatedProject, Vec<Diagno
                         profile.provenance,
                         &format!("workloads.{key}.profile.provenance"),
                         &mut errors,
-                    ).unwrap_or(Provenance::Manual { source: String::new() }),
+                    )
+                    .unwrap_or(Provenance::Manual {
+                        source: String::new(),
+                    }),
                 });
                 let deployment_context = w.deployment_context.map(|context| DeploymentContext {
                     schema_version: context.schema_version,
@@ -144,10 +147,18 @@ fn lower(raw: RawProject, limits: Limits) -> Result<ValidatedProject, Vec<Diagno
                 });
                 if schema_version == 2 {
                     if profile.is_none() {
-                        errors.push(diag("TCDSL_SCHEMA", format!("workloads.{key}.profile"), "schema version 2 requires a workload profile"));
+                        errors.push(diag(
+                            "TCDSL_SCHEMA",
+                            format!("workloads.{key}.profile"),
+                            "schema version 2 requires a workload profile",
+                        ));
                     }
                     if deployment_context.is_none() {
-                        errors.push(diag("TCDSL_SCHEMA", format!("workloads.{key}.deployment_context"), "schema version 2 requires deployment context"));
+                        errors.push(diag(
+                            "TCDSL_SCHEMA",
+                            format!("workloads.{key}.deployment_context"),
+                            "schema version 2 requires deployment context",
+                        ));
                     }
                 }
                 workloads.insert(
@@ -237,7 +248,10 @@ fn lower(raw: RawProject, limits: Limits) -> Result<ValidatedProject, Vec<Diagno
                 load.provenance,
                 &format!("dependencies.{key}.load_assumptions.provenance"),
                 &mut errors,
-            ).unwrap_or(Provenance::Manual { source: String::new() });
+            )
+            .unwrap_or(Provenance::Manual {
+                source: String::new(),
+            });
             LoadAssumptions {
                 schema_version: load.schema_version,
                 unit,

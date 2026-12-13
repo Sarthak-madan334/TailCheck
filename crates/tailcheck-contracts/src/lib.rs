@@ -173,13 +173,24 @@ pub fn validate_contracts(contracts: &ContractSet, tolerance: f64) -> Vec<Diagno
         if let Some(profile) = &w.profile {
             let path = format!("workloads.{id}.profile");
             if profile.schema_version != 1 {
-                out.push(diag("TCC024", format!("{path}.schema_version"), "unsupported workload profile schema version; expected 1".into()));
+                out.push(diag(
+                    "TCC024",
+                    format!("{path}.schema_version"),
+                    "unsupported workload profile schema version; expected 1".into(),
+                ));
             }
             let has_characteristics = !profile.request_mix.is_empty()
                 || profile.payload_bytes.is_some()
-                || profile.data_shape.as_ref().is_some_and(|shape| !shape.trim().is_empty());
+                || profile
+                    .data_shape
+                    .as_ref()
+                    .is_some_and(|shape| !shape.trim().is_empty());
             if !has_characteristics {
-                out.push(diag("TCC025", path.clone(), "profile must specify a request mix, payload size, or data shape".into()));
+                out.push(diag(
+                    "TCC025",
+                    path.clone(),
+                    "profile must specify a request mix, payload size, or data shape".into(),
+                ));
             }
             let mut mix_total = 0.0;
             if profile.request_mix.len() > 256 {
@@ -197,7 +208,8 @@ pub fn validate_contracts(contracts: &ContractSet, tolerance: f64) -> Vec<Diagno
                         out.push(diag(
                             "TCC026",
                             format!("{path}.request_mix.{class}"),
-                            "request mix labels must be non-empty and weights finite in [0,1]".into(),
+                            "request mix labels must be non-empty and weights finite in [0,1]"
+                                .into(),
                         ));
                     } else {
                         mix_total += *weight;
@@ -211,29 +223,66 @@ pub fn validate_contracts(contracts: &ContractSet, tolerance: f64) -> Vec<Diagno
                     ));
                 }
             }
-            validate_provenance(&profile.provenance, &format!("{path}.provenance"), &mut out, &diag);
-            if profile.data_shape.as_ref().is_some_and(|shape| shape.trim().is_empty()) {
-                out.push(diag("TCC028", format!("{path}.data_shape"), "data_shape must not be empty when supplied".into()));
+            validate_provenance(
+                &profile.provenance,
+                &format!("{path}.provenance"),
+                &mut out,
+                &diag,
+            );
+            if profile
+                .data_shape
+                .as_ref()
+                .is_some_and(|shape| shape.trim().is_empty())
+            {
+                out.push(diag(
+                    "TCC028",
+                    format!("{path}.data_shape"),
+                    "data_shape must not be empty when supplied".into(),
+                ));
             }
         }
         if let Some(deployment) = &w.deployment_context {
             let path = format!("workloads.{id}.deployment_context");
             if deployment.schema_version != 1 {
-                out.push(diag("TCC029", format!("{path}.schema_version"), "unsupported deployment schema version; expected 1".into()));
+                out.push(diag(
+                    "TCC029",
+                    format!("{path}.schema_version"),
+                    "unsupported deployment schema version; expected 1".into(),
+                ));
             }
             if deployment.environment.trim().is_empty() || deployment.runtime.trim().is_empty() {
-                out.push(diag("TCC030", path.clone(), "deployment environment and runtime are required".into()));
+                out.push(diag(
+                    "TCC030",
+                    path.clone(),
+                    "deployment environment and runtime are required".into(),
+                ));
             }
-            if deployment.region.as_ref().is_some_and(|value| value.trim().is_empty())
-                || deployment.instance_type.as_ref().is_some_and(|value| value.trim().is_empty())
+            if deployment
+                .region
+                .as_ref()
+                .is_some_and(|value| value.trim().is_empty())
+                || deployment
+                    .instance_type
+                    .as_ref()
+                    .is_some_and(|value| value.trim().is_empty())
             {
-                out.push(diag("TCC031", path.clone(), "region and instance_type must not be empty when supplied".into()));
+                out.push(diag(
+                    "TCC031",
+                    path.clone(),
+                    "region and instance_type must not be empty when supplied".into(),
+                ));
             }
             if deployment.cpu_cores.is_some() != deployment.memory_mib.is_some()
-                || deployment.cpu_cores.is_some_and(|value| !value.is_finite() || value <= 0.0)
+                || deployment
+                    .cpu_cores
+                    .is_some_and(|value| !value.is_finite() || value <= 0.0)
                 || deployment.memory_mib == Some(0)
             {
-                out.push(diag("TCC032", path.clone(), "CPU cores and memory_mib must be supplied together and be positive".into()));
+                out.push(diag(
+                    "TCC032",
+                    path.clone(),
+                    "CPU cores and memory_mib must be supplied together and be positive".into(),
+                ));
             }
             if deployment.instance_type.is_none() && deployment.cpu_cores.is_none() {
                 out.push(diag(
@@ -242,12 +291,26 @@ pub fn validate_contracts(contracts: &ContractSet, tolerance: f64) -> Vec<Diagno
                     "deployment context requires an instance_type or CPU/memory resources",
                 ));
             }
-            if deployment.config_fingerprint.as_ref().is_some_and(|fingerprint| {
-                fingerprint.len() != 64 || !fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit())
-            }) {
-                out.push(diag("TCC033", format!("{path}.config_fingerprint"), "config_fingerprint must be a 64-character hexadecimal SHA-256 digest".into()));
+            if deployment
+                .config_fingerprint
+                .as_ref()
+                .is_some_and(|fingerprint| {
+                    fingerprint.len() != 64
+                        || !fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+            {
+                out.push(diag(
+                    "TCC033",
+                    format!("{path}.config_fingerprint"),
+                    "config_fingerprint must be a 64-character hexadecimal SHA-256 digest".into(),
+                ));
             }
-            validate_provenance(&deployment.provenance, &format!("{path}.provenance"), &mut out, &diag);
+            validate_provenance(
+                &deployment.provenance,
+                &format!("{path}.provenance"),
+                &mut out,
+                &diag,
+            );
         }
     }
     for (id, d) in &contracts.dependencies {
@@ -289,16 +352,42 @@ pub fn validate_contracts(contracts: &ContractSet, tolerance: f64) -> Vec<Diagno
         }
         if let Some(load) = &d.load_assumptions {
             if load.schema_version != 1 {
-                out.push(diag("TCC034", format!("{p}.load_assumptions.schema_version"), "unsupported load contract schema version; expected 1".into()));
+                out.push(diag(
+                    "TCC034",
+                    format!("{p}.load_assumptions.schema_version"),
+                    "unsupported load contract schema version; expected 1".into(),
+                ));
             }
-            let load_range = LoadRange { min_rps: load.min_rps, max_rps: load.max_rps };
-            if !finite_nonnegative(load.target_rps) || load.target_rps <= 0.0 || !valid_range(&load_range) {
-                out.push(diag("TCC035", format!("{p}.load_assumptions"), "target and load range must be finite, positive/non-negative as appropriate, and ordered".into()));
+            let load_range = LoadRange {
+                min_rps: load.min_rps,
+                max_rps: load.max_rps,
+            };
+            if !finite_nonnegative(load.target_rps)
+                || load.target_rps <= 0.0
+                || !valid_range(&load_range)
+            {
+                out.push(diag(
+                    "TCC035",
+                    format!("{p}.load_assumptions"),
+                    "target and load range must be finite, positive/non-negative as appropriate, and ordered".into(),
+                ));
             }
-            if load.target_rps != d.load_rps || load.min_rps != d.load_range.min_rps || load.max_rps != d.load_range.max_rps {
-                out.push(diag("TCC036", format!("{p}.load_assumptions"), "load assumptions must match the dependency target and evidence range".into()));
+            if load.target_rps != d.load_rps
+                || load.min_rps != d.load_range.min_rps
+                || load.max_rps != d.load_range.max_rps
+            {
+                out.push(diag(
+                    "TCC036",
+                    format!("{p}.load_assumptions"),
+                    "load assumptions must match the dependency target and evidence range".into(),
+                ));
             }
-            validate_provenance(&load.provenance, &format!("{p}.load_assumptions.provenance"), &mut out, &diag);
+            validate_provenance(
+                &load.provenance,
+                &format!("{p}.load_assumptions.provenance"),
+                &mut out,
+                &diag,
+            );
         }
         if !valid_range(&d.measurement.observed_load) {
             out.push(diag(
@@ -314,7 +403,10 @@ pub fn validate_contracts(contracts: &ContractSet, tolerance: f64) -> Vec<Diagno
                 "measurement window is required".into(),
             ));
         }
-        if matches!(&d.provenance, Provenance::Empirical { .. } | Provenance::Measured { .. }) && d.measurement.sample_count == 0
+        if matches!(
+            &d.provenance,
+            Provenance::Empirical { .. } | Provenance::Measured { .. }
+        ) && d.measurement.sample_count == 0
         {
             out.push(diag(
                 "TCC012",
@@ -417,7 +509,11 @@ fn validate_provenance(
         | Provenance::Manual { source } => source,
     };
     if source.trim().is_empty() || source.len() > 1024 {
-        out.push(diag("TCC013", format!("{path}.source"), "provenance source must contain 1 to 1024 bytes".into()));
+        out.push(diag(
+            "TCC013",
+            format!("{path}.source"),
+            "provenance source must contain 1 to 1024 bytes".into(),
+        ));
     }
 }
 
