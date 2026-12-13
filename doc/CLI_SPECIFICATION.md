@@ -25,11 +25,13 @@ Treat JSON keys, diagnostic codes, and exit values as interfaces. Add fields com
 
 ## M2 analyze command
 
-`tailcheck analyze --config FILE --assume-independent` evaluates finite operation graphs under an explicit independence assertion covering dependency outcomes, repeat/retry executions, count selection, and branch choices. `--max-support`, `--max-intermediate`, `--max-operations`, and `--max-work` limit analysis resources. JSON sets `analysis_performed: true` and reports each endpoint's `lower`, `upper`, `budget`, `verdict`, latency-miss and unsuccessful-outcome bounds, assumptions, and diagnostics. `validate` keeps `analysis_performed: false`.
+`tailcheck analyze --config FILE --assume-independent` evaluates finite operation graphs under an explicit independence assertion covering dependency outcomes, repeat/retry executions, count selection, and branch choices. `--max-support`, `--max-intermediate`, `--max-operations`, and `--max-work` limit analysis resources. JSON sets `analysis_performed: true` and reports each endpoint's `lower`, `upper`, `budget`, `verdict`, latency-miss and unsuccessful-outcome bounds, assumptions, dependency evidence (provenance, sample count, target load and validated load range), and diagnostics. `validate` keeps `analysis_performed: false`.
 
 PASS requires the outward-rounded upper miss bound to be at most the budget. FAIL requires the lower bound to exceed it. Otherwise the result is INCONCLUSIVE. Input errors are INVALID, unsupported semantics are UNSUPPORTED. Exit codes: 0 successful init/validate or all analyzed endpoints PASS; 1 FAIL; 2 INCONCLUSIVE; 3 invalid input or I/O; 4 unsupported behavior. The branch-level exit code takes the highest-severity result.
 
 The numerical model encloses each parsed interior probability in its adjacent floating-point values, preserves exact zero and one, and rounds composition interval arithmetic outward. A valid distribution must admit total mass one within those input enclosures; malformed mass is rejected without normalization.
+
+Verdicts are conditional on the supplied dependency distributions applying throughout their declared load ranges. Measured or empirical distributions without explicit statistical confidence bounds widen all endpoint metrics to `[0, 1]`, producing INCONCLUSIVE rather than treating a sample histogram as the true distribution. A workload profile whose request mix is not represented in the operation graph has the same conservative fallback. The result lists these conditions and the dependency evidence used. Unsupported joint behaviors and resource limits also remain inconclusive or unsupported; no approximation is silently treated as exact.
 
 ## M2 review fixes
 
