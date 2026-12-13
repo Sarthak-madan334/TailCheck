@@ -35,4 +35,10 @@ Sequential execution stops at the first non-success. Parallel-all waits for ever
 
 The TOML frontend rejects a non-boundary decimal that rounds to binary zero or one. This prevents an underflowed positive failure mass from disappearing before probability composition. Zero and one remain valid when the literal denotes the exact boundary. Public PMFs are serialized but cannot be deserialized into unchecked interval state.
 
+## R5 verdict scope
+
+For the computed miss interval `[L,U]` and SLO budget `e`, PASS requires `U <= e`; FAIL requires `L > e`; otherwise the verdict is INCONCLUSIVE. Bounds and budgets must be finite probabilities, and bounds must satisfy `0 <= L <= U <= 1`; malformed bounds produce INVALID with a diagnostic. The CLI preserves the dependency provenance, sample count, target load and validated load interval used for each endpoint.
+
+The arithmetic interval encloses floating-point probability mass. It is conditional on the declared dependency distributions applying over their validated load ranges and on the explicit independence assumption. Empirical or measured distributions do not include confidence intervals in schema v1, so TailCheck widens endpoint risk, latency-miss and unsuccessful-outcome bounds to `[0,1]` for those inputs. A workload profile mix that is not represented in the execution graph is treated the same way. Neither a sample histogram nor an unmodeled request mix can therefore justify PASS or FAIL. Future statistical or workload approximations must supply conservative bounds before they can narrow this fallback.
+
 Only `retryable_error` may trigger another retry; success, terminal error, timeout, and cancellation stop immediately. The final exhausted retryable attempt retains that outcome. Resource work is charged cumulatively per endpoint, and equal retry states are combined after each attempt.
