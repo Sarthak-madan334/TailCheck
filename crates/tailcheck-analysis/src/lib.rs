@@ -1589,6 +1589,7 @@ mod tests {
                 min_rps: 0.0,
                 max_rps: 2.0,
             },
+            load_assumptions: None,
             resource_group: group.clone(),
             provenance: tailcheck_contracts::Provenance::Synthetic {
                 source: "fixture".into(),
