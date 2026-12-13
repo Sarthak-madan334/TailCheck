@@ -29,3 +29,10 @@ Sample count alone does not prove tail accuracy. Window length, traffic represen
 ## M2 use of contract distributions
 
 M2 reads finite joint duration/outcome mass. A slow success is a latency miss only beyond the endpoint deadline; a fast unsuccessful result is still an outcome failure. The endpoint miss event is their union. Load matching remains a contract precondition and does not model queues. Numeric bounds use outward rounding over the probability enclosures described in the mathematical model; the result remains conditional on declared evidence and independence.
+
+
+## Versioned provenance and deployment context
+
+Schema version 2 records the request mix and payload/data shape, deployment environment and runtime, and dependency load assumption next to the workload/dependency IDs they qualify. Load values use requests per second; the typed unit is `requests_per_second`. Target and min/max values must match the corresponding dependency contract, so evidence is never silently applied to a different load. A request mix must sum to 1 within (10^{-9}); TailCheck does not renormalize it.
+
+Provenance kinds are `measured`, `configured`, `inferred`, and `manual`; the existing `synthetic` and `empirical` kinds remain supported for schema 1 data. Every version-2 context block carries its own non-empty source. Configuration details use a SHA-256 fingerprint instead of raw configuration values to avoid putting secrets into contract files. Optional region, instance type, payload size, data shape, CPU/memory and fingerprint are omitted when unknown; CPU and memory must appear together.

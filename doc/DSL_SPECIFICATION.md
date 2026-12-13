@@ -31,3 +31,10 @@ The analyzer consumes finite joint duration/outcome rows. Its numerical interpre
 ## M2 input safeguards
 
 `retryable_outcomes` accepts only `retryable_error`. A floating-point literal that rounds to zero or one without denoting that exact boundary is rejected, including an underflowed positive mass. This conservative rule also applies to other numeric TOML fields because conversion to binary floats occurs during parsing. Use exact `0.0` and `1.0` for boundary probabilities.
+
+
+## R2 versioned contract context
+
+Root `schema_version = 1` remains compatible with the original load-scoped fields. Root `schema_version = 2` requires a `[workloads.<id>.profile]` table, a `[workloads.<id>.deployment_context]` table, and a `[dependencies.<id>.load_assumptions]` table. Each nested contract currently requires `schema_version = 1`; unknown fields and unsupported nested versions are rejected. See [R2 contract format](R2_CONTRACTS.md) and the valid [R2 example](../examples/valid/r2_contracts.toml).
+
+A version-2 profile may specify a normalized request mix, payload size in bytes, and/or data shape. The request mix defaults to an empty map; at least one of these characteristics must be supplied. Deployment context records environment, runtime, optional region and instance type, optional CPU/memory (which must be supplied together), and an optional SHA-256 configuration fingerprint. Each table carries its own provenance source. Load assumptions use `requests_per_second`, declare target and inclusive evidence range, and must match the dependency's existing load values exactly. Defaults are limited to fields explicitly marked optional; no profile, deployment, or load assumption is synthesized for schema 2.

@@ -10,6 +10,10 @@ use tailcheck_ir::{DependencyId, Diagnostic, ResourceGroupId, WorkloadId};
 pub enum Provenance {
     Synthetic { source: String },
     Empirical { source: String },
+    Measured { source: String },
+    Configured { source: String },
+    Inferred { source: String },
+    Manual { source: String },
 }
 
 /// Contracted distribution entry: duration in milliseconds, probability, outcome.
@@ -23,6 +27,48 @@ pub struct LoadRange {
     pub max_rps: f64,
 }
 
+/// Unit carried by a versioned load contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoadUnit {
+    RequestsPerSecond,
+}
+
+/// Versioned load and evidence assumptions for one dependency.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoadAssumptions {
+    pub schema_version: u32,
+    pub unit: LoadUnit,
+    pub target_rps: f64,
+    pub min_rps: f64,
+    pub max_rps: f64,
+    pub provenance: Provenance,
+}
+
+/// Versioned request shape used to qualify workload evidence.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkloadProfile {
+    pub schema_version: u32,
+    pub request_mix: BTreeMap<String, f64>,
+    pub payload_bytes: Option<u64>,
+    pub data_shape: Option<String>,
+    pub provenance: Provenance,
+}
+
+/// Versioned deployment details that can affect measured latency.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeploymentContext {
+    pub schema_version: u32,
+    pub environment: String,
+    pub region: Option<String>,
+    pub runtime: String,
+    pub instance_type: Option<String>,
+    pub cpu_cores: Option<f64>,
+    pub memory_mib: Option<u64>,
+    pub config_fingerprint: Option<String>,
+    pub provenance: Provenance,
+}
+
 /// Workload rates and deployment identity.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Workload {
@@ -31,6 +77,10 @@ pub struct Workload {
     pub background_rps: f64,
     pub deployment: String,
     pub traffic_class: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<WorkloadProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_context: Option<DeploymentContext>,
 }
 
 /// Evidence metadata kept with every dependency distribution.
@@ -49,6 +99,8 @@ pub struct DependencyContract {
     pub workload: WorkloadId,
     pub load_rps: f64,
     pub load_range: LoadRange,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_assumptions: Option<LoadAssumptions>,
     pub resource_group: ResourceGroupId,
     pub provenance: Provenance,
     pub measurement: MeasurementMetadata,
@@ -118,6 +170,148 @@ pub fn validate_contracts(contracts: &ContractSet, tolerance: f64) -> Vec<Diagno
                 "deployment and traffic_class are required".into(),
             ));
         }
+        if let Some(profile) = &w.profile {
+            let path = format!("workloads.{id}.profile");
+            if profile.schema_version != 1 {
+                out.push(diag(
+                    "TCC024",
+                    format!("{path}.schema_version"),
+                    "unsupported workload profile schema version; expected 1".into(),
+                ));
+            }
+            let has_characteristics = !profile.request_mix.is_empty()
+                || profile.payload_bytes.is_some()
+                || profile
+                    .data_shape
+                    .as_ref()
+                    .is_some_and(|shape| !shape.trim().is_empty());
+            if !has_characteristics {
+                out.push(diag(
+                    "TCC025",
+                    path.clone(),
+                    "profile must specify a request mix, payload size, or data shape".into(),
+                ));
+            }
+            let mut mix_total = 0.0;
+            if profile.request_mix.len() > 256 {
+                out.push(diag(
+                    "TCC037",
+                    format!("{path}.request_mix"),
+                    "request_mix supports at most 256 classes".into(),
+                ));
+            } else {
+                for (class, weight) in &profile.request_mix {
+                    if class.trim().is_empty()
+                        || !weight.is_finite()
+                        || !(0.0..=1.0).contains(weight)
+                    {
+                        out.push(diag(
+                            "TCC026",
+                            format!("{path}.request_mix.{class}"),
+                            "request mix labels must be non-empty and weights finite in [0,1]"
+                                .into(),
+                        ));
+                    } else {
+                        mix_total += *weight;
+                    }
+                }
+                if !profile.request_mix.is_empty() && (mix_total - 1.0).abs() > 1e-9 {
+                    out.push(diag(
+                        "TCC027",
+                        format!("{path}.request_mix"),
+                        format!("request mix weights sum to {mix_total}; expected 1"),
+                    ));
+                }
+            }
+            validate_provenance(
+                &profile.provenance,
+                &format!("{path}.provenance"),
+                &mut out,
+                &diag,
+            );
+            if profile
+                .data_shape
+                .as_ref()
+                .is_some_and(|shape| shape.trim().is_empty())
+            {
+                out.push(diag(
+                    "TCC028",
+                    format!("{path}.data_shape"),
+                    "data_shape must not be empty when supplied".into(),
+                ));
+            }
+        }
+        if let Some(deployment) = &w.deployment_context {
+            let path = format!("workloads.{id}.deployment_context");
+            if deployment.schema_version != 1 {
+                out.push(diag(
+                    "TCC029",
+                    format!("{path}.schema_version"),
+                    "unsupported deployment schema version; expected 1".into(),
+                ));
+            }
+            if deployment.environment.trim().is_empty() || deployment.runtime.trim().is_empty() {
+                out.push(diag(
+                    "TCC030",
+                    path.clone(),
+                    "deployment environment and runtime are required".into(),
+                ));
+            }
+            if deployment
+                .region
+                .as_ref()
+                .is_some_and(|value| value.trim().is_empty())
+                || deployment
+                    .instance_type
+                    .as_ref()
+                    .is_some_and(|value| value.trim().is_empty())
+            {
+                out.push(diag(
+                    "TCC031",
+                    path.clone(),
+                    "region and instance_type must not be empty when supplied".into(),
+                ));
+            }
+            if deployment.cpu_cores.is_some() != deployment.memory_mib.is_some()
+                || deployment
+                    .cpu_cores
+                    .is_some_and(|value| !value.is_finite() || value <= 0.0)
+                || deployment.memory_mib == Some(0)
+            {
+                out.push(diag(
+                    "TCC032",
+                    path.clone(),
+                    "CPU cores and memory_mib must be supplied together and be positive".into(),
+                ));
+            }
+            if deployment.instance_type.is_none() && deployment.cpu_cores.is_none() {
+                out.push(diag(
+                    "TCC038",
+                    path.clone(),
+                    "deployment context requires an instance_type or CPU/memory resources".into(),
+                ));
+            }
+            if deployment
+                .config_fingerprint
+                .as_ref()
+                .is_some_and(|fingerprint| {
+                    fingerprint.len() != 64
+                        || !fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+            {
+                out.push(diag(
+                    "TCC033",
+                    format!("{path}.config_fingerprint"),
+                    "config_fingerprint must be a 64-character hexadecimal SHA-256 digest".into(),
+                ));
+            }
+            validate_provenance(
+                &deployment.provenance,
+                &format!("{path}.provenance"),
+                &mut out,
+                &diag,
+            );
+        }
     }
     for (id, d) in &contracts.dependencies {
         let p = format!("dependencies.{id}");
@@ -156,6 +350,45 @@ pub fn validate_contracts(contracts: &ContractSet, tolerance: f64) -> Vec<Diagno
                 "load range must be finite, non-negative, and max >= min".into(),
             ));
         }
+        if let Some(load) = &d.load_assumptions {
+            if load.schema_version != 1 {
+                out.push(diag(
+                    "TCC034",
+                    format!("{p}.load_assumptions.schema_version"),
+                    "unsupported load contract schema version; expected 1".into(),
+                ));
+            }
+            let load_range = LoadRange {
+                min_rps: load.min_rps,
+                max_rps: load.max_rps,
+            };
+            if !finite_nonnegative(load.target_rps)
+                || load.target_rps <= 0.0
+                || !valid_range(&load_range)
+            {
+                out.push(diag(
+                    "TCC035",
+                    format!("{p}.load_assumptions"),
+                    "target and load range must be finite, positive/non-negative as appropriate, and ordered".into(),
+                ));
+            }
+            if load.target_rps != d.load_rps
+                || load.min_rps != d.load_range.min_rps
+                || load.max_rps != d.load_range.max_rps
+            {
+                out.push(diag(
+                    "TCC036",
+                    format!("{p}.load_assumptions"),
+                    "load assumptions must match the dependency target and evidence range".into(),
+                ));
+            }
+            validate_provenance(
+                &load.provenance,
+                &format!("{p}.load_assumptions.provenance"),
+                &mut out,
+                &diag,
+            );
+        }
         if !valid_range(&d.measurement.observed_load) {
             out.push(diag(
                 "TCC010",
@@ -170,7 +403,10 @@ pub fn validate_contracts(contracts: &ContractSet, tolerance: f64) -> Vec<Diagno
                 "measurement window is required".into(),
             ));
         }
-        if matches!(&d.provenance, Provenance::Empirical { .. }) && d.measurement.sample_count == 0
+        if matches!(
+            &d.provenance,
+            Provenance::Empirical { .. } | Provenance::Measured { .. }
+        ) && d.measurement.sample_count == 0
         {
             out.push(diag(
                 "TCC012",
@@ -178,16 +414,7 @@ pub fn validate_contracts(contracts: &ContractSet, tolerance: f64) -> Vec<Diagno
                 "empirical contracts require a positive sample count".into(),
             ));
         }
-        let source = match &d.provenance {
-            Provenance::Synthetic { source } | Provenance::Empirical { source } => source,
-        };
-        if source.trim().is_empty() {
-            out.push(diag(
-                "TCC013",
-                format!("{p}.provenance.source"),
-                "provenance source is required".into(),
-            ));
-        }
+        validate_provenance(&d.provenance, &format!("{p}.provenance"), &mut out, &diag);
         if !d.outcomes.is_empty() {
             let mut sum = 0.0;
             for (i, OutcomePoint(_ms, probability, _outcome)) in d.outcomes.iter().enumerate() {
@@ -267,6 +494,29 @@ pub fn validate_contracts(contracts: &ContractSet, tolerance: f64) -> Vec<Diagno
     }
     out
 }
+fn validate_provenance(
+    provenance: &Provenance,
+    path: &str,
+    out: &mut Vec<Diagnostic>,
+    diag: &impl Fn(&str, String, String) -> Diagnostic,
+) {
+    let source = match provenance {
+        Provenance::Synthetic { source }
+        | Provenance::Empirical { source }
+        | Provenance::Measured { source }
+        | Provenance::Configured { source }
+        | Provenance::Inferred { source }
+        | Provenance::Manual { source } => source,
+    };
+    if source.trim().is_empty() || source.len() > 1024 {
+        out.push(diag(
+            "TCC013",
+            format!("{path}.source"),
+            "provenance source must contain 1 to 1024 bytes".into(),
+        ));
+    }
+}
+
 fn finite_nonnegative(v: f64) -> bool {
     v.is_finite() && v >= 0.0
 }
@@ -277,6 +527,46 @@ fn valid_range(r: &LoadRange) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn versioned_context_and_provenance_round_trip() {
+        let load = LoadAssumptions {
+            schema_version: 1,
+            unit: LoadUnit::RequestsPerSecond,
+            target_rps: 10.0,
+            min_rps: 1.0,
+            max_rps: 20.0,
+            provenance: Provenance::Measured {
+                source: "load test report".into(),
+            },
+        };
+        let profile = WorkloadProfile {
+            schema_version: 1,
+            request_mix: BTreeMap::from([("standard".into(), 0.75), ("priority".into(), 0.25)]),
+            payload_bytes: Some(512),
+            data_shape: Some("checkout-v1".into()),
+            provenance: Provenance::Inferred {
+                source: "sampled request classes".into(),
+            },
+        };
+        let deployment = DeploymentContext {
+            schema_version: 1,
+            environment: "staging".into(),
+            region: Some("us-east-1".into()),
+            runtime: "rust-1.85".into(),
+            instance_type: Some("c7g.large".into()),
+            cpu_cores: Some(2.0),
+            memory_mib: Some(4096),
+            config_fingerprint: Some("a".repeat(64)),
+            provenance: Provenance::Manual {
+                source: "deployment manifest".into(),
+            },
+        };
+        let encoded = serde_json::to_string(&(&load, &profile, &deployment)).unwrap();
+        let decoded: (LoadAssumptions, WorkloadProfile, DeploymentContext) =
+            serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, (load, profile, deployment));
+    }
+
     #[test]
     fn rejects_non_normalized_distribution_without_repair() {
         let w = WorkloadId::new("w").unwrap();
@@ -291,6 +581,8 @@ mod tests {
                     background_rps: 0.0,
                     deployment: "demo".into(),
                     traffic_class: "x".into(),
+                    profile: None,
+                    deployment_context: None,
                 },
             )]),
             resource_groups: BTreeMap::from([(g.clone(), "db".into())]),
@@ -304,6 +596,7 @@ mod tests {
                         min_rps: 1.0,
                         max_rps: 20.0,
                     },
+                    load_assumptions: None,
                     resource_group: g,
                     provenance: Provenance::Synthetic {
                         source: "test".into(),

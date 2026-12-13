@@ -3,8 +3,9 @@
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use tailcheck_contracts::{
-    ContractSet, DependencyContract, EndpointSlo, LoadRange, MeasurementMetadata, OutcomePoint,
-    Provenance, Workload, validate_contracts,
+    ContractSet, DependencyContract, DeploymentContext, EndpointSlo, LoadAssumptions, LoadRange,
+    LoadUnit, MeasurementMetadata, OutcomePoint, Provenance, Workload, WorkloadProfile,
+    validate_contracts,
 };
 use tailcheck_ir::{
     CancelPolicy, CountPoint, CountSpec, DependencyId, DependencyUse, Diagnostic, EdgeKind,
@@ -103,20 +104,66 @@ pub fn parse_str_with_limits(
 
 fn lower(raw: RawProject, limits: Limits) -> Result<ValidatedProject, Vec<Diagnostic>> {
     let mut errors = Vec::new();
-    if raw.schema_version != 1 {
+    let schema_version = raw.schema_version;
+    if !matches!(schema_version, 1 | 2) {
         errors.push(diag(
             "TCDSL_SCHEMA",
             "schema_version",
-            format!(
-                "unsupported schema version {}; expected 1",
-                raw.schema_version
-            ),
+            format!("unsupported schema version {schema_version}; supported versions are 1 and 2"),
         ));
     }
     let mut workloads = BTreeMap::new();
     for (key, w) in raw.workloads {
         match WorkloadId::new(key.clone()) {
             Ok(id) => {
+                let profile = w.profile.map(|profile| WorkloadProfile {
+                    schema_version: profile.schema_version,
+                    request_mix: profile.request_mix,
+                    payload_bytes: profile.payload_bytes,
+                    data_shape: profile.data_shape,
+                    provenance: lower_provenance(
+                        profile.provenance,
+                        &format!("workloads.{key}.profile.provenance"),
+                        &mut errors,
+                    )
+                    .unwrap_or(Provenance::Manual {
+                        source: String::new(),
+                    }),
+                });
+                let deployment_context = w.deployment_context.map(|context| DeploymentContext {
+                    schema_version: context.schema_version,
+                    environment: context.environment,
+                    region: context.region,
+                    runtime: context.runtime,
+                    instance_type: context.instance_type,
+                    cpu_cores: context.cpu_cores,
+                    memory_mib: context.memory_mib,
+                    config_fingerprint: context.config_fingerprint,
+                    provenance: lower_provenance(
+                        context.provenance,
+                        &format!("workloads.{key}.deployment_context.provenance"),
+                        &mut errors,
+                    )
+                    .unwrap_or(Provenance::Manual {
+                        source: String::new(),
+                    }),
+                });
+                if schema_version == 2 {
+                    if profile.is_none() {
+                        errors.push(diag(
+                            "TCDSL_SCHEMA",
+                            format!("workloads.{key}.profile"),
+                            "schema version 2 requires a workload profile",
+                        ));
+                    }
+                    if deployment_context.is_none() {
+                        errors.push(diag(
+                            "TCDSL_SCHEMA",
+                            format!("workloads.{key}.deployment_context"),
+                            "schema version 2 requires deployment context",
+                        ));
+                    }
+                }
                 workloads.insert(
                     id.clone(),
                     Workload {
@@ -125,6 +172,8 @@ fn lower(raw: RawProject, limits: Limits) -> Result<ValidatedProject, Vec<Diagno
                         background_rps: w.background_rps.unwrap_or(0.0),
                         deployment: w.deployment,
                         traffic_class: w.traffic_class,
+                        profile,
+                        deployment_context,
                     },
                 );
             }
@@ -179,22 +228,49 @@ fn lower(raw: RawProject, limits: Limits) -> Result<ValidatedProject, Vec<Diagno
                 continue;
             }
         };
-        let provenance = match d.provenance.kind.as_str() {
-            "synthetic" => Provenance::Synthetic {
-                source: d.provenance.source,
-            },
-            "empirical" => Provenance::Empirical {
-                source: d.provenance.source,
-            },
-            other => {
-                errors.push(diag(
-                    "TCDSL_SCHEMA",
-                    format!("dependencies.{key}.provenance.kind"),
-                    format!("unknown provenance kind {other}"),
-                ));
-                continue;
-            }
+        let Some(provenance) = lower_provenance(
+            d.provenance,
+            &format!("dependencies.{key}.provenance"),
+            &mut errors,
+        ) else {
+            continue;
         };
+        let load_assumptions = d.load_assumptions.map(|load| {
+            let unit = match load.unit.as_str() {
+                "requests_per_second" => LoadUnit::RequestsPerSecond,
+                other => {
+                    errors.push(diag(
+                        "TCDSL_SCHEMA",
+                        format!("dependencies.{key}.load_assumptions.unit"),
+                        format!("unsupported load unit {other}"),
+                    ));
+                    LoadUnit::RequestsPerSecond
+                }
+            };
+            let provenance = lower_provenance(
+                load.provenance,
+                &format!("dependencies.{key}.load_assumptions.provenance"),
+                &mut errors,
+            )
+            .unwrap_or(Provenance::Manual {
+                source: String::new(),
+            });
+            LoadAssumptions {
+                schema_version: load.schema_version,
+                unit,
+                target_rps: load.target_rps,
+                min_rps: load.min_rps,
+                max_rps: load.max_rps,
+                provenance,
+            }
+        });
+        if schema_version == 2 && load_assumptions.is_none() {
+            errors.push(diag(
+                "TCDSL_SCHEMA",
+                format!("dependencies.{key}.load_assumptions"),
+                "schema version 2 requires a versioned load contract",
+            ));
+        }
         dependencies.insert(
             id.clone(),
             DependencyContract {
@@ -205,6 +281,7 @@ fn lower(raw: RawProject, limits: Limits) -> Result<ValidatedProject, Vec<Diagno
                     min_rps: d.load_range.min_rps,
                     max_rps: d.load_range.max_rps,
                 },
+                load_assumptions,
                 resource_group: group,
                 provenance,
                 measurement: MeasurementMetadata {
@@ -785,6 +862,30 @@ fn lower_op(
     );
     Some(node_id)
 }
+fn lower_provenance(
+    raw: RawProvenance,
+    path: &str,
+    errors: &mut Vec<Diagnostic>,
+) -> Option<Provenance> {
+    let source = raw.source;
+    match raw.kind.as_str() {
+        "synthetic" => Some(Provenance::Synthetic { source }),
+        "empirical" => Some(Provenance::Empirical { source }),
+        "measured" => Some(Provenance::Measured { source }),
+        "configured" => Some(Provenance::Configured { source }),
+        "inferred" => Some(Provenance::Inferred { source }),
+        "manual" => Some(Provenance::Manual { source }),
+        other => {
+            errors.push(diag(
+                "TCDSL_SCHEMA",
+                format!("{path}.kind"),
+                format!("unknown provenance kind {other}"),
+            ));
+            None
+        }
+    }
+}
+
 fn parse_cancel(s: &str) -> Option<CancelPolicy> {
     match s {
         "cancel" => Some(CancelPolicy::Cancel),
@@ -977,6 +1078,40 @@ struct RawWorkload {
     background_rps: Option<f64>,
     deployment: String,
     traffic_class: String,
+    #[serde(default)]
+    profile: Option<RawWorkloadProfile>,
+    #[serde(default)]
+    deployment_context: Option<RawDeploymentContext>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawWorkloadProfile {
+    schema_version: u32,
+    #[serde(default)]
+    request_mix: BTreeMap<String, f64>,
+    #[serde(default)]
+    payload_bytes: Option<u64>,
+    #[serde(default)]
+    data_shape: Option<String>,
+    provenance: RawProvenance,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDeploymentContext {
+    schema_version: u32,
+    environment: String,
+    #[serde(default)]
+    region: Option<String>,
+    runtime: String,
+    #[serde(default)]
+    instance_type: Option<String>,
+    #[serde(default)]
+    cpu_cores: Option<f64>,
+    #[serde(default)]
+    memory_mib: Option<u64>,
+    #[serde(default)]
+    config_fingerprint: Option<String>,
+    provenance: RawProvenance,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -988,6 +1123,16 @@ struct RawResourceGroup {
 struct RawRange {
     min_rps: f64,
     max_rps: f64,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawLoadAssumptions {
+    schema_version: u32,
+    unit: String,
+    target_rps: f64,
+    min_rps: f64,
+    max_rps: f64,
+    provenance: RawProvenance,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1012,6 +1157,8 @@ struct RawDependency {
     load_range: RawRange,
     resource_group: String,
     provenance: RawProvenance,
+    #[serde(default)]
+    load_assumptions: Option<RawLoadAssumptions>,
     measurement: RawMeasurement,
     outcomes: Vec<(u64, f64, Outcome)>,
 }
