@@ -112,6 +112,26 @@ fn lower(raw: RawProject, limits: Limits) -> Result<ValidatedProject, Vec<Diagno
             format!("unsupported schema version {schema_version}; supported versions are 1 and 2"),
         ));
     }
+    let mut conditions = BTreeMap::new();
+    for (name, declaration) in raw.conditions {
+        let name = name.trim().to_owned();
+        if name.is_empty() || !probability(declaration.probability_yes) {
+            errors.push(diag(
+                "TCDSL_CONDITION",
+                format!("conditions.{name}"),
+                "condition name must be non-empty and probability_yes must be finite and in [0,1]",
+            ));
+        } else if conditions
+            .insert(name.clone(), declaration.probability_yes)
+            .is_some()
+        {
+            errors.push(diag(
+                "TCDSL_CONDITION",
+                format!("conditions.{name}"),
+                "condition names must be unique after trimming whitespace",
+            ));
+        }
+    }
     let mut workloads = BTreeMap::new();
     for (key, w) in raw.workloads {
         match WorkloadId::new(key.clone()) {
@@ -357,6 +377,7 @@ fn lower(raw: RawProject, limits: Limits) -> Result<ValidatedProject, Vec<Diagno
                 &mut nodes,
                 &mut edges,
                 &mut dependency_uses,
+                &mut conditions,
                 &mut errors,
             ) {
                 child_roots.push(root);
@@ -421,7 +442,7 @@ fn lower(raw: RawProject, limits: Limits) -> Result<ValidatedProject, Vec<Diagno
         let Some(workload) = contracts.workloads.get(&slo.workload) else {
             continue;
         };
-        let calls = expected_calls(root, &nodes);
+        let calls = expected_calls(root, &nodes, &conditions);
         for (dependency, multiplicity) in calls {
             let Some(contract) = contracts.dependencies.get(&dependency) else {
                 errors.push(diag(
@@ -453,6 +474,7 @@ fn lower(raw: RawProject, limits: Limits) -> Result<ValidatedProject, Vec<Diagno
     errors.extend(validate_graph(&ExecutionGraph {
         roots: roots.clone(),
         nodes: nodes.clone(),
+        conditions: conditions.clone(),
         edges: edges.clone(),
         dependency_uses: dependency_uses.clone(),
     }));
@@ -463,6 +485,7 @@ fn lower(raw: RawProject, limits: Limits) -> Result<ValidatedProject, Vec<Diagno
             graph: ExecutionGraph {
                 roots,
                 nodes,
+                conditions,
                 edges,
                 dependency_uses,
             },
@@ -472,7 +495,11 @@ fn lower(raw: RawProject, limits: Limits) -> Result<ValidatedProject, Vec<Diagno
     }
 }
 
-fn expected_calls(root: &NodeId, nodes: &BTreeMap<NodeId, Node>) -> BTreeMap<DependencyId, f64> {
+fn expected_calls(
+    root: &NodeId,
+    nodes: &BTreeMap<NodeId, Node>,
+    conditions: &BTreeMap<String, f64>,
+) -> BTreeMap<DependencyId, f64> {
     let mut result = BTreeMap::new();
     let Some(node) = nodes.get(root) else {
         return result;
@@ -483,7 +510,7 @@ fn expected_calls(root: &NodeId, nodes: &BTreeMap<NodeId, Node>) -> BTreeMap<Dep
         }
         Operation::Sequential { children } | Operation::ParallelAll { children } => {
             for child in children {
-                add_counts(&mut result, expected_calls(child, nodes), 1.0)
+                add_counts(&mut result, expected_calls(child, nodes, conditions), 1.0)
             }
         }
         Operation::Repeat { count, body, .. } => {
@@ -495,26 +522,26 @@ fn expected_calls(root: &NodeId, nodes: &BTreeMap<NodeId, Node>) -> BTreeMap<Dep
                     .sum(),
                 CountSpec::BoundedUnknown { max, .. } => f64::from(*max),
             };
-            add_counts(&mut result, expected_calls(body, nodes), factor);
+            add_counts(&mut result, expected_calls(body, nodes, conditions), factor);
         }
-        Operation::Branch {
-            probability_yes,
-            yes,
-            no,
-            ..
-        } => {
-            add_counts(&mut result, expected_calls(yes, nodes), *probability_yes);
+        Operation::Branch { condition, yes, no } => {
+            let probability_yes = conditions.get(condition).copied().unwrap_or(0.0);
             add_counts(
                 &mut result,
-                expected_calls(no, nodes),
-                1.0 - *probability_yes,
+                expected_calls(yes, nodes, conditions),
+                probability_yes,
+            );
+            add_counts(
+                &mut result,
+                expected_calls(no, nodes, conditions),
+                1.0 - probability_yes,
             );
         }
         Operation::Mixture { arms } => {
             for arm in arms {
                 add_counts(
                     &mut result,
-                    expected_calls(&arm.node, nodes),
+                    expected_calls(&arm.node, nodes, conditions),
                     arm.probability,
                 )
             }
@@ -523,17 +550,17 @@ fn expected_calls(root: &NodeId, nodes: &BTreeMap<NodeId, Node>) -> BTreeMap<Dep
             max_attempts, body, ..
         } => add_counts(
             &mut result,
-            expected_calls(body, nodes),
+            expected_calls(body, nodes, conditions),
             f64::from(*max_attempts),
         ),
         Operation::Timeout { body, .. } => {
-            add_counts(&mut result, expected_calls(body, nodes), 1.0)
+            add_counts(&mut result, expected_calls(body, nodes, conditions), 1.0)
         }
         Operation::Hedge {
             primary, backup, ..
         } => {
-            add_counts(&mut result, expected_calls(primary, nodes), 1.0);
-            add_counts(&mut result, expected_calls(backup, nodes), 1.0);
+            add_counts(&mut result, expected_calls(primary, nodes, conditions), 1.0);
+            add_counts(&mut result, expected_calls(backup, nodes, conditions), 1.0);
         }
         Operation::Unknown { .. } => {}
     }
@@ -559,6 +586,7 @@ fn lower_op(
     nodes: &mut BTreeMap<NodeId, Node>,
     edges: &mut Vec<GraphEdge>,
     uses: &mut Vec<DependencyUse>,
+    conditions: &mut BTreeMap<String, f64>,
     errors: &mut Vec<Diagnostic>,
 ) -> Option<NodeId> {
     *count += 1;
@@ -587,6 +615,7 @@ fn lower_op(
                 nodes,
                 edges,
                 uses,
+                conditions,
                 errors,
             )?;
             edges.push(GraphEdge {
@@ -681,19 +710,50 @@ fn lower_op(
             }
         }
         "branch" => {
-            let (Some(condition), Some(p), Some(yes), Some(no)) =
-                (raw.condition, raw.probability_yes, raw.yes, raw.no)
-            else {
+            let (Some(condition), Some(yes), Some(no)) = (raw.condition, raw.yes, raw.no) else {
                 fail(
-                    "branch requires condition, probability_yes, yes and no".into(),
+                    "branch requires condition, yes and no; declare probability_yes on the condition or branch".into(),
                     errors,
                 );
                 return None;
             };
-            if condition.trim().is_empty() {
+            let condition = condition.trim().to_owned();
+            if condition.is_empty() {
                 fail("branch condition must not be empty".into(), errors);
                 return None;
             }
+            let p = match raw.probability_yes {
+                Some(p) if probability(p) => match conditions.get(&condition) {
+                    Some(declared) if *declared != p => {
+                        fail(
+                            format!(
+                                "branch probability_yes {p} conflicts with shared condition probability {declared}"
+                            ),
+                            errors,
+                        );
+                        return None;
+                    }
+                    Some(declared) => *declared,
+                    None => {
+                        conditions.insert(condition.clone(), p);
+                        p
+                    }
+                },
+                Some(_) => {
+                    fail("probability_yes must be finite and in [0,1]".into(), errors);
+                    return None;
+                }
+                None => match conditions.get(&condition) {
+                    Some(p) => *p,
+                    None => {
+                        fail(
+                            "branch condition has no probability_yes declaration".into(),
+                            errors,
+                        );
+                        return None;
+                    }
+                },
+            };
             if !probability(p) {
                 fail("probability_yes must be finite and in [0,1]".into(), errors);
                 return None;
@@ -702,7 +762,6 @@ fn lower_op(
             let n = child!(no, "no", EdgeKind::BranchNo, 1)?;
             Operation::Branch {
                 condition,
-                probability_yes: p,
                 yes: y,
                 no: n,
             }
@@ -1065,10 +1124,17 @@ fn diag(code: &str, path: impl Into<String>, message: impl Into<String>) -> Diag
 #[serde(deny_unknown_fields)]
 struct RawProject {
     schema_version: u32,
+    #[serde(default)]
+    conditions: BTreeMap<String, RawCondition>,
     workloads: BTreeMap<String, RawWorkload>,
     resource_groups: BTreeMap<String, RawResourceGroup>,
     dependencies: BTreeMap<String, RawDependency>,
     endpoints: BTreeMap<String, RawEndpoint>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCondition {
+    probability_yes: f64,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

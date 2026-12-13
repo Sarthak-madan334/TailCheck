@@ -32,6 +32,68 @@ contract="product"
         assert_eq!(p.graph.dependency_uses.len(), 1);
     }
     #[test]
+    fn sequence_order_multiplicity_and_round_trip_are_preserved() {
+        let input = VALID
+            .replace(
+                "[endpoints.checkout]",
+                "[dependencies.other]\nworkload=\"checkout\"\nload_rps=100.0\nload_range={min_rps=1.0,max_rps=200.0}\nresource_group=\"catalog\"\nprovenance={kind=\"synthetic\",source=\"unit fixture\"}\nmeasurement={window=\"fixture\",sample_count=0,observed_load={min_rps=1.0,max_rps=200.0}}\noutcomes=[[40,0.995,\"success\"],[250,0.005,\"success\"]]\n\n[endpoints.checkout]",
+            )
+            .replace(
+                "[[endpoints.checkout.operations]]\nkind=\"call\"\ncontract=\"product\"",
+                "[[endpoints.checkout.operations]]\nkind=\"sequential\"\n[[endpoints.checkout.operations.children]]\nkind=\"call\"\ncontract=\"other\"\n[[endpoints.checkout.operations.children]]\nkind=\"call\"\ncontract=\"product\"\n[[endpoints.checkout.operations.children]]\nkind=\"call\"\ncontract=\"product\"",
+            );
+        let project = parse_str(&input).unwrap();
+        let root = project.graph.roots.values().next().unwrap();
+        let children = match &project.graph.nodes[root].operation {
+            tailcheck_ir::Operation::Sequential { children } => children,
+            operation => panic!("expected sequence, got {operation:?}"),
+        };
+        assert_eq!(children.len(), 3);
+        assert_ne!(children[1], children[2]);
+        let contracts: Vec<_> = children
+            .iter()
+            .map(|id| match &project.graph.nodes[id].operation {
+                tailcheck_ir::Operation::Call { contract } => contract.as_str(),
+                operation => panic!("expected call, got {operation:?}"),
+            })
+            .collect();
+        assert_eq!(contracts, ["other", "product", "product"]);
+        assert_eq!(project.graph.dependency_uses.len(), 3);
+        let encoded = toml::to_string(&project.graph).unwrap();
+        let decoded: tailcheck_ir::ExecutionGraph = toml::from_str(&encoded).unwrap();
+        assert_eq!(decoded, project.graph);
+    }
+    #[test]
+    fn shared_condition_is_declared_once_and_inherited_by_branches() {
+        let input = VALID
+            .replace(
+                "[endpoints.checkout]",
+                "[conditions.region]\nprobability_yes=0.25\n\n[endpoints.checkout]",
+            )
+            .replace(
+                "[[endpoints.checkout.operations]]\nkind=\"call\"\ncontract=\"product\"",
+                "[[endpoints.checkout.operations]]\nkind=\"branch\"\ncondition=\"region\"\nyes={kind=\"call\",contract=\"product\"}\nno={kind=\"call\",contract=\"product\"}\n[[endpoints.checkout.operations]]\nkind=\"branch\"\ncondition=\"region\"\nyes={kind=\"call\",contract=\"product\"}\nno={kind=\"call\",contract=\"product\"}",
+            );
+        let project = parse_str(&input).unwrap();
+        assert_eq!(project.graph.conditions.len(), 1);
+        assert_eq!(project.graph.conditions.get("region"), Some(&0.25));
+        let branches: Vec<_> = project
+            .graph
+            .nodes
+            .values()
+            .filter_map(|node| match &node.operation {
+                tailcheck_ir::Operation::Branch { condition, .. } => Some(condition.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(branches, vec!["region", "region"]);
+        let conflicting = input.replace(
+            "condition=\"region\"\nyes=",
+            "condition=\"region\"\nprobability_yes=0.75\nyes=",
+        );
+        assert!(parse_str(&conflicting).is_err());
+    }
+    #[test]
     fn unknown_operation_is_reported_as_unsupported() {
         let s = VALID.replace(r#"kind="call""#, r#"kind="dynamic_call""#);
         let e = parse_str(&s).unwrap_err();

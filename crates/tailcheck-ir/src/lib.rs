@@ -147,7 +147,6 @@ pub enum Operation {
     },
     Branch {
         condition: String,
-        probability_yes: f64,
         yes: NodeId,
         no: NodeId,
     },
@@ -242,6 +241,9 @@ pub struct DependencyUse {
 pub struct ExecutionGraph {
     pub roots: BTreeMap<EndpointId, NodeId>,
     pub nodes: BTreeMap<NodeId, Node>,
+    /// Shared condition probabilities, stored once and referenced by branch nodes.
+    #[serde(default)]
+    pub conditions: BTreeMap<String, f64>,
     pub edges: Vec<GraphEdge>,
     pub dependency_uses: Vec<DependencyUse>,
 }
@@ -257,6 +259,23 @@ pub struct Diagnostic {
 /// Validates graph references and cycles without recursive traversal.
 pub fn validate_graph(graph: &ExecutionGraph) -> Vec<Diagnostic> {
     let mut out = Vec::new();
+    let mut referenced_conditions = BTreeSet::new();
+    for (condition, probability) in &graph.conditions {
+        if condition.trim().is_empty() || condition.trim() != condition {
+            out.push(Diagnostic {
+                code: "TCIR007".into(),
+                path: format!("conditions.{condition}"),
+                message: "condition identifiers must be non-empty and trimmed".into(),
+            });
+        }
+        if !probability.is_finite() || !(0.0..=1.0).contains(probability) {
+            out.push(Diagnostic {
+                code: "TCIR008".into(),
+                path: format!("conditions.{condition}.probability_yes"),
+                message: "condition probability must be finite and in [0,1]".into(),
+            });
+        }
+    }
     for (endpoint, root) in &graph.roots {
         if !graph.nodes.contains_key(root) {
             out.push(Diagnostic {
@@ -267,6 +286,7 @@ pub fn validate_graph(graph: &ExecutionGraph) -> Vec<Diagnostic> {
         }
     }
     let mut adjacency: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+    let mut outgoing: BTreeMap<NodeId, Vec<(NodeId, EdgeKind, u32)>> = BTreeMap::new();
     for (id, node) in &graph.nodes {
         if id != &node.id {
             out.push(Diagnostic {
@@ -276,6 +296,16 @@ pub fn validate_graph(graph: &ExecutionGraph) -> Vec<Diagnostic> {
             });
         }
         let children = node.operation.child_ids();
+        if let Operation::Branch { condition, .. } = &node.operation {
+            referenced_conditions.insert(condition.as_str());
+            if !graph.conditions.contains_key(condition) {
+                out.push(Diagnostic {
+                    code: "TCIR009".into(),
+                    path: format!("nodes.{id}.condition"),
+                    message: format!("branch condition `{condition}` is not declared"),
+                });
+            }
+        }
         for child in &children {
             if !graph.nodes.contains_key(*child) {
                 out.push(Diagnostic {
@@ -289,6 +319,53 @@ pub fn validate_graph(graph: &ExecutionGraph) -> Vec<Diagnostic> {
                     .or_default()
                     .push((**child).clone());
             }
+        }
+    }
+    for condition in graph.conditions.keys() {
+        if !referenced_conditions.contains(condition.as_str()) {
+            out.push(Diagnostic {
+                code: "TCIR015".into(),
+                path: format!("conditions.{condition}"),
+                message: "condition declaration is not referenced by a branch".into(),
+            });
+        }
+    }
+    for edge in &graph.edges {
+        outgoing.entry(edge.from.clone()).or_default().push((
+            edge.to.clone(),
+            edge.kind,
+            edge.ordinal,
+        ));
+    }
+    for (id, node) in &graph.nodes {
+        let mut expected = Vec::new();
+        for (ordinal, child) in node.operation.child_ids().into_iter().enumerate() {
+            let relation = match &node.operation {
+                Operation::Sequential { .. } => EdgeKind::Sequence,
+                Operation::ParallelAll { .. } => EdgeKind::Parallel,
+                Operation::Repeat { .. } => EdgeKind::Repeat,
+                Operation::Branch { .. } if ordinal == 0 => EdgeKind::BranchYes,
+                Operation::Branch { .. } => EdgeKind::BranchNo,
+                Operation::Mixture { .. } => EdgeKind::Mixture,
+                Operation::Retry { .. } => EdgeKind::Retry,
+                Operation::Timeout { .. } => EdgeKind::Timeout,
+                Operation::Hedge { .. } if ordinal == 0 => EdgeKind::HedgePrimary,
+                Operation::Hedge { .. } => EdgeKind::HedgeBackup,
+                Operation::Call { .. } | Operation::Unknown { .. } => continue,
+            };
+            if let Ok(ordinal) = u32::try_from(ordinal) {
+                expected.push(((*child).clone(), relation, ordinal));
+            }
+        }
+        let mut actual = outgoing.remove(id).unwrap_or_default();
+        expected.sort_unstable();
+        actual.sort_unstable();
+        if expected != actual {
+            out.push(Diagnostic {
+                code: "TCIR010".into(),
+                path: format!("nodes.{id}.children"),
+                message: "operation children and ordered graph edges do not match".into(),
+            });
         }
     }
     // Iterative three-color DFS avoids stack growth on manually constructed graphs.
@@ -349,6 +426,41 @@ pub fn validate_graph(graph: &ExecutionGraph) -> Vec<Diagnostic> {
             });
         }
     }
+    let mut dependency_nodes = BTreeMap::new();
+    for usage in &graph.dependency_uses {
+        if dependency_nodes
+            .insert(usage.node.clone(), usage.dependency.clone())
+            .is_some()
+        {
+            out.push(Diagnostic {
+                code: "TCIR011".into(),
+                path: format!("dependency_uses.{}", usage.node),
+                message: "operation occurrence has multiple dependency records".into(),
+            });
+        }
+        match graph.nodes.get(&usage.node).map(|node| &node.operation) {
+            Some(Operation::Call { contract }) if contract == &usage.dependency => {}
+            Some(Operation::Call { .. }) => out.push(Diagnostic {
+                code: "TCIR012".into(),
+                path: format!("dependency_uses.{}", usage.node),
+                message: "dependency record does not match the call operation".into(),
+            }),
+            _ => out.push(Diagnostic {
+                code: "TCIR013".into(),
+                path: format!("dependency_uses.{}", usage.node),
+                message: "dependency record must reference a call operation".into(),
+            }),
+        }
+    }
+    for (id, node) in &graph.nodes {
+        if matches!(&node.operation, Operation::Call { .. }) && !dependency_nodes.contains_key(id) {
+            out.push(Diagnostic {
+                code: "TCIR014".into(),
+                path: format!("nodes.{id}"),
+                message: "call operation has no dependency occurrence record".into(),
+            });
+        }
+    }
     out
 }
 
@@ -389,10 +501,138 @@ mod tests {
                     },
                 ),
             ]),
+            conditions: BTreeMap::new(),
             edges: vec![],
             dependency_uses: vec![],
         };
         assert!(validate_graph(&graph).iter().any(|d| d.code == "TCIR004"));
+    }
+    #[test]
+    fn graph_validator_rejects_edges_that_reorder_sequence_occurrences() {
+        let root = NodeId::new("root").unwrap();
+        let first = NodeId::new("first").unwrap();
+        let second = NodeId::new("second").unwrap();
+        let graph = ExecutionGraph {
+            roots: BTreeMap::new(),
+            nodes: BTreeMap::from([
+                (
+                    root.clone(),
+                    Node {
+                        id: root.clone(),
+                        source: None,
+                        operation: Operation::Sequential {
+                            children: vec![first.clone(), second.clone()],
+                        },
+                    },
+                ),
+                (
+                    first.clone(),
+                    Node {
+                        id: first.clone(),
+                        source: None,
+                        operation: Operation::Unknown {
+                            reason: "first".into(),
+                        },
+                    },
+                ),
+                (
+                    second.clone(),
+                    Node {
+                        id: second.clone(),
+                        source: None,
+                        operation: Operation::Unknown {
+                            reason: "second".into(),
+                        },
+                    },
+                ),
+            ]),
+            conditions: BTreeMap::new(),
+            edges: vec![
+                GraphEdge {
+                    from: root.clone(),
+                    to: second,
+                    kind: EdgeKind::Sequence,
+                    ordinal: 0,
+                },
+                GraphEdge {
+                    from: root,
+                    to: first,
+                    kind: EdgeKind::Sequence,
+                    ordinal: 1,
+                },
+            ],
+            dependency_uses: vec![],
+        };
+        assert!(validate_graph(&graph).iter().any(|d| d.code == "TCIR010"));
+    }
+    #[test]
+    fn graph_round_trip_keeps_sequence_occurrences_and_condition_table() {
+        let first = NodeId::new("first").unwrap();
+        let second = NodeId::new("second").unwrap();
+        let root = NodeId::new("root").unwrap();
+        let graph = ExecutionGraph {
+            roots: BTreeMap::from([(EndpointId::new("ep").unwrap(), root.clone())]),
+            nodes: BTreeMap::from([
+                (
+                    root.clone(),
+                    Node {
+                        id: root.clone(),
+                        source: None,
+                        operation: Operation::Sequential {
+                            children: vec![first.clone(), second.clone()],
+                        },
+                    },
+                ),
+                (
+                    first.clone(),
+                    Node {
+                        id: first.clone(),
+                        source: None,
+                        operation: Operation::Call {
+                            contract: DependencyId::new("dep").unwrap(),
+                        },
+                    },
+                ),
+                (
+                    second.clone(),
+                    Node {
+                        id: second.clone(),
+                        source: None,
+                        operation: Operation::Call {
+                            contract: DependencyId::new("dep").unwrap(),
+                        },
+                    },
+                ),
+            ]),
+            conditions: BTreeMap::from([("region".into(), 0.25)]),
+            edges: vec![
+                GraphEdge {
+                    from: root.clone(),
+                    to: first.clone(),
+                    kind: EdgeKind::Sequence,
+                    ordinal: 0,
+                },
+                GraphEdge {
+                    from: root,
+                    to: second.clone(),
+                    kind: EdgeKind::Sequence,
+                    ordinal: 1,
+                },
+            ],
+            dependency_uses: vec![
+                DependencyUse {
+                    node: first,
+                    dependency: DependencyId::new("dep").unwrap(),
+                },
+                DependencyUse {
+                    node: second,
+                    dependency: DependencyId::new("dep").unwrap(),
+                },
+            ],
+        };
+        let encoded = serde_json::to_string(&graph).unwrap();
+        let decoded: ExecutionGraph = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, graph);
     }
 }
 
