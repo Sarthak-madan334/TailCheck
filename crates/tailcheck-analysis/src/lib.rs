@@ -2,7 +2,7 @@
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
-use tailcheck_contracts::{ContractSet, EndpointSlo};
+use tailcheck_contracts::{ContractSet, EndpointSlo, has_normalized_probability_mass};
 use tailcheck_ir::{
     CancelPolicy, CountSpec, EndpointId, ExecutionGraph, NodeId, Operation, Outcome, RepeatMode,
 };
@@ -129,6 +129,11 @@ impl Pmf {
             if !mass.probability.is_finite() || !(0.0..=1.0).contains(&mass.probability) {
                 return Err(AnalysisError::InvalidProbability);
             }
+        }
+        if !has_normalized_probability_mass(masses.iter().map(|mass| mass.probability)) {
+            return Err(AnalysisError::InvalidMass(
+                masses.iter().map(|mass| mass.probability).sum(),
+            ));
         }
         let mut merged = BTreeMap::<(u64, Outcome), ProbabilityBounds>::new();
         for mass in masses {
@@ -852,19 +857,14 @@ fn mix_pmfs(arms: Vec<(f64, Pmf)>, limits: Limits) -> Result<Pmf, AnalysisError>
     if arms.is_empty() {
         return Err(AnalysisError::Empty);
     }
-    let mut total = ProbabilityBounds {
-        lower: 0.0,
-        upper: 0.0,
-    };
     let mut diagnostic_total = 0.0;
     for (weight, _) in &arms {
         if !weight.is_finite() || !(0.0..=1.0).contains(weight) {
             return Err(AnalysisError::InvalidProbability);
         }
-        total = add_bounds(total, input_bounds(*weight));
         diagnostic_total += *weight;
     }
-    if total.lower > 1.0 || total.upper < 1.0 {
+    if !has_normalized_probability_mass(arms.iter().map(|(weight, _)| *weight)) {
         return Err(AnalysisError::InvalidMass(diagnostic_total));
     }
     let mut merged = BTreeMap::new();
@@ -1107,6 +1107,86 @@ mod tests {
             ),
             Err(AnalysisError::SupportLimit { .. })
         ));
+    }
+    #[test]
+    fn input_mass_validation_matches_contract_validation() {
+        for probabilities in [
+            vec![0.1, 0.2, 0.7],
+            vec![0.0, 0.4, 0.6],
+            vec![0.4, 0.599_999_999_5],
+        ] {
+            let masses = probabilities
+                .iter()
+                .enumerate()
+                .map(|(index, probability)| Mass {
+                    duration_ms: index as u64,
+                    outcome: Outcome::Success,
+                    probability: *probability,
+                })
+                .collect();
+            assert_eq!(
+                Pmf::new(masses).is_ok(),
+                tailcheck_contracts::has_normalized_probability_mass(probabilities.iter().copied())
+            );
+        }
+    }
+    #[test]
+    fn zero_mass_is_omitted_but_positive_small_mass_and_aggregation_are_preserved() {
+        let distribution = Pmf::new(vec![
+            Mass {
+                duration_ms: 1,
+                outcome: Outcome::Success,
+                probability: 0.0,
+            },
+            Mass {
+                duration_ms: 2,
+                outcome: Outcome::Success,
+                probability: 0.2,
+            },
+            Mass {
+                duration_ms: 2,
+                outcome: Outcome::Success,
+                probability: 0.3,
+            },
+            Mass {
+                duration_ms: 3,
+                outcome: Outcome::TerminalError,
+                probability: 0.5,
+            },
+        ])
+        .unwrap();
+        assert_eq!(distribution.masses.len(), 2);
+        assert!(distribution.masses.iter().all(|mass| mass.duration_ms != 1));
+        assert!(distribution.masses.iter().any(|mass| {
+            mass.duration_ms == 2
+                && mass.outcome == Outcome::Success
+                && (mass.probability - 0.5).abs() < 1e-12
+        }));
+
+        let small = Pmf::new(vec![
+            Mass {
+                duration_ms: 4,
+                outcome: Outcome::Success,
+                probability: 1e-200,
+            },
+            Mass {
+                duration_ms: 5,
+                outcome: Outcome::Success,
+                probability: 0.5,
+            },
+            Mass {
+                duration_ms: 6,
+                outcome: Outcome::TerminalError,
+                probability: 0.5,
+            },
+        ])
+        .unwrap();
+        assert!(
+            small
+                .masses
+                .iter()
+                .any(|mass| mass.duration_ms == 4 && mass.probability > 0.0)
+        );
     }
     #[test]
     fn deadline_boundary_is_not_a_miss() {

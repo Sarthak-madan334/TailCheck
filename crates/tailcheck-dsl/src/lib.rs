@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use tailcheck_contracts::{
     ContractSet, DependencyContract, DeploymentContext, EndpointSlo, LoadAssumptions, LoadRange,
     LoadUnit, MeasurementMetadata, OutcomePoint, Provenance, Workload, WorkloadProfile,
-    validate_contracts,
+    has_normalized_probability_mass, validate_contracts,
 };
 use tailcheck_ir::{
     CancelPolicy, CountPoint, CountSpec, DependencyId, DependencyUse, Diagnostic, EdgeKind,
@@ -22,7 +22,6 @@ pub struct Limits {
     pub max_bytes: usize,
     pub max_nesting: usize,
     pub max_nodes: usize,
-    pub probability_tolerance: f64,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -30,7 +29,6 @@ impl Default for Limits {
             max_bytes: 1_048_576,
             max_nesting: 128,
             max_nodes: 10_000,
-            probability_tolerance: 1e-9,
         }
     }
 }
@@ -69,13 +67,6 @@ pub fn parse_str_with_limits(
             "TCDSL_PROBABILITY",
             "$",
             format!("numeric literal near byte {offset} rounds to zero or one"),
-        )]);
-    }
-    if !limits.probability_tolerance.is_finite() || limits.probability_tolerance < 0.0 {
-        return Err(vec![diag(
-            "TCDSL_CONFIG",
-            "$",
-            "probability tolerance must be finite and non-negative",
         )]);
     }
     if let Err(depth) = check_nesting(input, limits.max_nesting) {
@@ -434,7 +425,7 @@ fn lower(raw: RawProject, limits: Limits) -> Result<ValidatedProject, Vec<Diagno
         dependencies,
         endpoints,
     };
-    errors.extend(validate_contracts(&contracts, limits.probability_tolerance));
+    errors.extend(validate_contracts(&contracts));
     for (endpoint, slo) in &contracts.endpoints {
         let Some(root) = roots.get(endpoint) else {
             continue;
@@ -693,7 +684,7 @@ fn lower_op(
                 fail("repeat requires count, mode and body".into(), errors);
                 return None;
             };
-            let count_spec = parse_count(c, limits.probability_tolerance, path, errors)?;
+            let count_spec = parse_count(c, path, errors)?;
             let mode = match mode.as_str() {
                 "serial" => RepeatMode::Serial,
                 "parallel_all" => RepeatMode::ParallelAll,
@@ -775,8 +766,18 @@ fn lower_op(
                 fail("mixture must have at least one arm".into(), errors);
                 return None;
             }
+            let weights: Vec<_> = arms.iter().map(|arm| arm.probability).collect();
+            let weights_valid = weights.iter().all(|weight| probability(*weight));
+            if weights_valid && !has_normalized_probability_mass(weights.iter().copied()) {
+                let sum: f64 = weights.iter().sum();
+                fail(
+                    format!(
+                        "mixture weights sum to {sum}; expected 1 within adjacent-float rounding bounds"
+                    ),
+                    errors,
+                );
+            }
             let mut result = Vec::new();
-            let mut sum = 0.0;
             for (i, a) in arms.into_iter().enumerate() {
                 if !probability(a.probability) {
                     fail(
@@ -785,7 +786,6 @@ fn lower_op(
                     );
                     continue;
                 }
-                sum += a.probability;
                 let Some(id) = child!(
                     a.operation,
                     &format!("arm.{i}"),
@@ -798,9 +798,6 @@ fn lower_op(
                     probability: a.probability,
                     node: id,
                 });
-            }
-            if (sum - 1.0).abs() > limits.probability_tolerance {
-                fail(format!("mixture weights sum to {sum}; expected 1"), errors);
             }
             Operation::Mixture { arms: result }
         }
@@ -1013,12 +1010,7 @@ fn validate_operation_fields(raw: &RawOperation, path: &str, errors: &mut Vec<Di
 fn probability(p: f64) -> bool {
     p.is_finite() && (0.0..=1.0).contains(&p)
 }
-fn parse_count(
-    raw: RawCount,
-    tolerance: f64,
-    path: &str,
-    errors: &mut Vec<Diagnostic>,
-) -> Option<CountSpec> {
+fn parse_count(raw: RawCount, path: &str, errors: &mut Vec<Diagnostic>) -> Option<CountSpec> {
     let allowed: &[&str] = match raw.kind.as_str() {
         "fixed" => &["value"],
         "distribution" => &["points"],
@@ -1063,7 +1055,8 @@ fn parse_count(
                 ));
                 return None;
             }
-            let mut sum = 0.0;
+            let probabilities: Vec<_> = points.iter().map(|point| point.probability).collect();
+            let probabilities_valid = probabilities.iter().all(|p| probability(*p));
             for p in &points {
                 if !probability(p.probability) {
                     errors.push(diag(
@@ -1072,13 +1065,15 @@ fn parse_count(
                         "count probabilities must be finite and in [0,1]",
                     ));
                 }
-                sum += p.probability;
             }
-            if (sum - 1.0).abs() > tolerance {
+            if probabilities_valid
+                && !has_normalized_probability_mass(probabilities.iter().copied())
+            {
+                let sum: f64 = probabilities.iter().sum();
                 errors.push(diag(
                     "TCDSL_PROBABILITY",
                     path,
-                    format!("count probabilities sum to {sum}; expected 1"),
+                    format!("count probabilities sum to {sum}; expected 1 within adjacent-float rounding bounds"),
                 ));
             }
             Some(CountSpec::Distribution {
