@@ -288,7 +288,7 @@ pub fn validate_contracts(contracts: &ContractSet, tolerance: f64) -> Vec<Diagno
                 out.push(diag(
                     "TCC038",
                     path.clone(),
-                    "deployment context requires an instance_type or CPU/memory resources",
+                    "deployment context requires an instance_type or CPU/memory resources".into(),
                 ));
             }
             if deployment
