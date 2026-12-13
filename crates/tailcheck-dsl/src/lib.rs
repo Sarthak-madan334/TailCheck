@@ -143,7 +143,10 @@ fn lower(raw: RawProject, limits: Limits) -> Result<ValidatedProject, Vec<Diagno
                         context.provenance,
                         &format!("workloads.{key}.deployment_context.provenance"),
                         &mut errors,
-                    ).unwrap_or(Provenance::Manual { source: String::new() }),
+                    )
+                    .unwrap_or(Provenance::Manual {
+                        source: String::new(),
+                    }),
                 });
                 if schema_version == 2 {
                     if profile.is_none() {
