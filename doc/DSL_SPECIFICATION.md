@@ -1,10 +1,21 @@
 # M1 DSL specification (implemented subset)
 
-Input is strict TOML with `schema_version = 1`. Root tables are `[workloads.<id>]`, `[resource_groups.<id>]`, `[dependencies.<id>]`, and `[endpoints.<id>]`. Unknown fields are rejected. IDs are ASCII letters/digits, underscore, dot, or dash, up to 128 characters.
+Input is strict TOML with `schema_version = 1`. Root tables are `[workloads.<id>]`, `[resource_groups.<id>]`, `[dependencies.<id>]`, `[conditions.<id>]`, and `[endpoints.<id>]`. Unknown fields are rejected. IDs are ASCII letters/digits, underscore, dot, or dash, up to 128 characters.
 
 Workloads require positive `load_rps`, `deployment`, and `traffic_class`; optional `background_rps` defaults to zero. Dependencies require their workload, positive `load_rps`, `[dependencies.<id>.load_range]`, `resource_group`, provenance (`synthetic` or `empirical` with source), measurement window/sample count/observed load, and `outcomes` tuples `[duration_ms, probability, outcome]`. Outcome labels are `success`, `retryable_error`, `terminal_error`, `timeout`, or `cancelled`. Probabilities must be in [0,1] and sum to one. Evidence ranges must contain the contract load and the observed range.
 
-Endpoints require workload, positive deadline, max miss probability in [0,1], and one or more `[[endpoints.<id>.operations]]` entries. Operations: `call`, `sequential`, `parallel_all`, `repeat`, `branch`, `mixture`, `retry`, `timeout`, `hedge`. Unknown kinds are rejected as unsupported. `repeat.count` supports fixed, normalized discrete distribution, or bounded unknown. Branch/mixture probabilities are validated. Nested operation fields are strict.
+Endpoints require workload, positive deadline, max miss probability in [0,1], and one or more `[[endpoints.<id>.operations]]` entries. Operations: `call`, `sequential`, `parallel_all`, `repeat`, `branch`, `mixture`, `retry`, `timeout`, `hedge`. Unknown kinds are rejected as unsupported. `repeat.count` supports fixed, normalized discrete distribution, or bounded unknown. A branch references a named condition. Declare a shared condition once with `[conditions.<name>]` and `probability_yes`; branches may omit their own probability. For compatibility, a branch may still provide `probability_yes` inline, but all branches with that name must agree and the parser stores one graph-level probability. Nested operation fields are strict.
+
+```toml
+[conditions.region]
+probability_yes = 0.25
+
+[[endpoints.checkout.operations]]
+kind = "branch"
+condition = "region"
+yes = { kind = "call", contract = "local" }
+no = { kind = "call", contract = "remote" }
+```
 
 The validator applies default 1 MiB input, 128 nesting-level, and 10,000-node limits. It checks a structural offered-load estimate against each dependency's declared load range. Retry and hedge use conservative call multiplicities; branch, mixture, and distribution counts use expected multiplicity. This does not model queueing, correlated arrivals, actual runtime cancellation, latency composition, or SLO risk. See the [M1 report](M1_IMPLEMENTATION_REPORT.md).
 
@@ -26,7 +37,7 @@ Treat field names and enum spellings as public API. Bump the schema version for 
 
 ## M2 analysis interpretation
 
-The analyzer consumes finite joint duration/outcome rows. Its numerical interpretation encloses each interior probability between adjacent representable binary floats, keeps zero and one exact, and requires normalized mass to be possible within those enclosures. Sequential execution stops on a non-success, parallel-all waits for every child, and repeat integrates every count point. Retry, timeout, and hedge follow the mathematical model. Use `--assume-independent` to assert independent dependency outcomes, repeat/retry executions, count selection, and branch choices. Bounded-unknown counts, multiple branch conditions without a joint law, and continuing timeout/hedge work are unsupported. `validate` remains structural.
+The analyzer consumes finite joint duration/outcome rows. Its numerical interpretation encloses each interior probability between adjacent representable binary floats, keeps zero and one exact, and requires normalized mass to be possible within those enclosures. Sequential execution stops on a non-success and skips later operations, parallel-all waits for every child, and repeat integrates every count point. A named branch condition is sampled once and reused wherever referenced. Use `--assume-independent` to assert independent dependency outcomes, repeat/retry executions, and distinct branch conditions. Multiple distinct branch conditions without a joint law, bounded-unknown counts, and continuing timeout/hedge work are unsupported. `validate` remains structural.
 
 ## M2 input safeguards
 

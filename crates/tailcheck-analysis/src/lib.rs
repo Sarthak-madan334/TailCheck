@@ -302,17 +302,59 @@ pub fn evaluate_endpoint(
         .roots
         .get(endpoint_id)
         .ok_or_else(|| AnalysisError::MissingReference(format!("endpoint {endpoint_id}")))?;
+    let mut branch_conditions = BTreeSet::new();
+    let mut visited = BTreeSet::new();
+    let mut pending = vec![root.clone()];
     let mut operations = 0usize;
-    let mut conditions = BTreeSet::new();
-    let pmf = evaluate_node(
-        root,
-        graph,
-        contracts,
-        limits,
-        0,
-        &mut operations,
-        &mut conditions,
-    )?;
+    while let Some(id) = pending.pop() {
+        if !visited.insert(id.clone()) {
+            continue;
+        }
+        operations = operations.checked_add(1).ok_or(AnalysisError::WorkLimit)?;
+        if operations > limits.max_operations {
+            return Err(AnalysisError::WorkLimit);
+        }
+        let node = graph
+            .nodes
+            .get(&id)
+            .ok_or_else(|| AnalysisError::MissingReference(id.to_string()))?;
+        if let Operation::Branch { condition, .. } = &node.operation {
+            branch_conditions.insert(condition.as_str());
+        }
+        pending.extend(node.operation.child_ids().into_iter().cloned());
+    }
+    if branch_conditions.len() > 1 {
+        return Err(AnalysisError::Unsupported(
+            "multiple branch conditions require a joint condition model".into(),
+        ));
+    }
+    let pmf = if let Some(condition) = branch_conditions.first().copied() {
+        let probability_yes = *graph
+            .conditions
+            .get(condition)
+            .ok_or_else(|| AnalysisError::MissingReference(format!("condition {condition}")))?;
+        let mut arms = Vec::with_capacity(2);
+        for (probability, decision) in [(1.0 - probability_yes, false), (probability_yes, true)] {
+            if probability == 0.0 {
+                continue;
+            }
+            arms.push((
+                probability,
+                evaluate_node(
+                    root,
+                    graph,
+                    contracts,
+                    limits,
+                    0,
+                    &mut operations,
+                    Some((condition, decision)),
+                )?,
+            ));
+        }
+        mix_pmfs(arms, limits)?
+    } else {
+        evaluate_node(root, graph, contracts, limits, 0, &mut operations, None)?
+    };
     let bounds = pmf.deadline_miss(_endpoint.deadline_ms);
     Ok((pmf, bounds))
 }
@@ -324,7 +366,7 @@ fn evaluate_node(
     limits: Limits,
     depth: usize,
     operations: &mut usize,
-    conditions: &mut BTreeSet<String>,
+    condition_choice: Option<(&str, bool)>,
 ) -> Result<Pmf, AnalysisError> {
     *operations = operations.checked_add(1).ok_or(AnalysisError::WorkLimit)?;
     if depth > 128 || *operations > limits.max_operations {
@@ -369,7 +411,7 @@ fn evaluate_node(
             depth,
             Completion::Sequential,
             operations,
-            conditions,
+            condition_choice,
         ),
         Operation::ParallelAll { children } => fold_children(
             children,
@@ -379,10 +421,9 @@ fn evaluate_node(
             depth,
             Completion::ParallelAll,
             operations,
-            conditions,
+            condition_choice,
         ),
         Operation::Repeat { count, mode, body } => {
-            let branch_count_before = conditions.len();
             let child = evaluate_node(
                 body,
                 graph,
@@ -390,27 +431,16 @@ fn evaluate_node(
                 limits,
                 depth + 1,
                 operations,
-                conditions,
+                condition_choice,
             )?;
             match count {
                 CountSpec::Fixed { value } => {
-                    if *value > 1 && conditions.len() > branch_count_before {
-                        return Err(AnalysisError::Unsupported(
-                            "repeated branch decisions require a joint condition model".into(),
-                        ));
-                    }
                     if *value as usize > limits.max_work {
                         return Err(AnalysisError::WorkLimit);
                     }
                     repeat_pmf(child, *value, *mode, limits)
                 }
                 CountSpec::Distribution { points } => {
-                    if points.iter().any(|p| p.count > 1) && conditions.len() > branch_count_before
-                    {
-                        return Err(AnalysisError::Unsupported(
-                            "repeated branch decisions require a joint condition model".into(),
-                        ));
-                    }
                     if points.len() > limits.max_work {
                         return Err(AnalysisError::WorkLimit);
                     }
@@ -428,21 +458,31 @@ fn evaluate_node(
                 )),
             }
         }
-        Operation::Branch {
-            condition,
-            probability_yes,
-            yes,
-            no,
-        } => {
-            if !conditions.is_empty() || !conditions.insert(condition.clone()) {
-                return Err(AnalysisError::Unsupported(format!(
-                    "shared branch condition `{condition}` requires a joint condition model"
-                )));
+        Operation::Branch { condition, yes, no } => {
+            let probability_yes = *graph
+                .conditions
+                .get(condition)
+                .ok_or_else(|| AnalysisError::MissingReference(format!("condition {condition}")))?;
+            if let Some((assigned_condition, choose_yes)) = condition_choice {
+                if assigned_condition != condition {
+                    return Err(AnalysisError::Unsupported(
+                        "multiple branch conditions require a joint condition model".into(),
+                    ));
+                }
+                return evaluate_node(
+                    if choose_yes { yes } else { no },
+                    graph,
+                    contracts,
+                    limits,
+                    depth + 1,
+                    operations,
+                    condition_choice,
+                );
             }
             mix_pmfs(
                 vec![
                     (
-                        *probability_yes,
+                        probability_yes,
                         evaluate_node(
                             yes,
                             graph,
@@ -450,11 +490,11 @@ fn evaluate_node(
                             limits,
                             depth + 1,
                             operations,
-                            conditions,
+                            condition_choice,
                         )?,
                     ),
                     (
-                        1.0 - *probability_yes,
+                        1.0 - probability_yes,
                         evaluate_node(
                             no,
                             graph,
@@ -462,7 +502,7 @@ fn evaluate_node(
                             limits,
                             depth + 1,
                             operations,
-                            conditions,
+                            condition_choice,
                         )?,
                     ),
                 ],
@@ -484,7 +524,7 @@ fn evaluate_node(
                         limits,
                         depth + 1,
                         operations,
-                        conditions,
+                        condition_choice,
                     )?,
                 ));
             }
@@ -502,7 +542,7 @@ fn evaluate_node(
                 limits,
                 depth + 1,
                 operations,
-                conditions,
+                condition_choice,
             )?;
             if *cancel == CancelPolicy::Continue {
                 return Err(AnalysisError::Unsupported(
@@ -534,7 +574,7 @@ fn evaluate_node(
                 limits,
                 depth + 1,
                 operations,
-                conditions,
+                condition_choice,
             )?;
             retry_pmf(
                 inner,
@@ -558,7 +598,7 @@ fn evaluate_node(
                 limits,
                 depth + 1,
                 operations,
-                conditions,
+                condition_choice,
             )?;
             let b = evaluate_node(
                 backup,
@@ -567,7 +607,7 @@ fn evaluate_node(
                 limits,
                 depth + 1,
                 operations,
-                conditions,
+                condition_choice,
             )?;
             hedge_pmf(&a, &b, *delay_ms, *cancel, limits)
         }
@@ -753,7 +793,7 @@ fn fold_children(
     depth: usize,
     mode: Completion,
     operations: &mut usize,
-    conditions: &mut BTreeSet<String>,
+    condition_choice: Option<(&str, bool)>,
 ) -> Result<Pmf, AnalysisError> {
     let mut iter = children.iter();
     let first = iter.next().ok_or(AnalysisError::Empty)?;
@@ -764,9 +804,17 @@ fn fold_children(
         limits,
         depth + 1,
         operations,
-        conditions,
+        condition_choice,
     )?;
     for id in iter {
+        if mode == Completion::Sequential
+            && current
+                .masses
+                .iter()
+                .all(|mass| mass.outcome != Outcome::Success)
+        {
+            break;
+        }
         let next = evaluate_node(
             id,
             graph,
@@ -774,7 +822,7 @@ fn fold_children(
             limits,
             depth + 1,
             operations,
-            conditions,
+            condition_choice,
         )?;
         current = current.compose(&next, mode, Some(Dependence::Independent), limits)?;
     }
@@ -988,6 +1036,26 @@ mod tests {
                 .iter()
                 .any(|m| m.duration_ms == 8 && m.outcome == Outcome::RetryableError)
         );
+        let skipped = pmf(vec![Mass {
+            duration_ms: 100,
+            outcome: Outcome::Success,
+            probability: 1.0,
+        }]);
+        let after_failure = seq
+            .compose(
+                &skipped,
+                Completion::Sequential,
+                Some(Dependence::Independent),
+                Limits::default(),
+            )
+            .unwrap();
+        assert!(
+            after_failure
+                .masses
+                .iter()
+                .any(|m| { m.duration_ms == 8 && m.outcome == Outcome::RetryableError })
+        );
+        assert!(!after_failure.masses.iter().any(|m| m.duration_ms == 108));
         let par = a
             .compose(
                 &b,
@@ -1165,33 +1233,6 @@ mod tests {
         .unwrap();
         assert_eq!(result.masses[0].duration_ms, 7);
         assert_eq!(result.masses[0].outcome, Outcome::TerminalError);
-    }
-    #[test]
-    fn rejects_multiple_shared_or_distinct_branch_conditions() {
-        let condition = "region".to_string();
-        let yes = pmf(vec![Mass {
-            duration_ms: 1,
-            outcome: Outcome::Success,
-            probability: 1.0,
-        }]);
-        let no = pmf(vec![Mass {
-            duration_ms: 2,
-            outcome: Outcome::Success,
-            probability: 1.0,
-        }]);
-        let one = mix_pmfs(
-            vec![(0.5, yes.clone()), (0.5, no.clone())],
-            Limits::default(),
-        )
-        .unwrap();
-        assert!((one.deadline_miss(1).upper - 0.5).abs() < 1e-12);
-        let nested = Operation::Branch {
-            condition: condition.clone(),
-            probability_yes: 0.5,
-            yes: NodeId::new("y").unwrap(),
-            no: NodeId::new("n").unwrap(),
-        };
-        assert!(matches!(nested, Operation::Branch { .. }));
     }
     #[test]
     fn probability_bound_components_are_separate() {
@@ -1438,7 +1479,6 @@ mod tests {
                     source: None,
                     operation: Operation::Branch {
                         condition: "region".into(),
-                        probability_yes: 0.5,
                         yes: inner.clone(),
                         no: other.clone(),
                     },
@@ -1451,7 +1491,6 @@ mod tests {
                     source: None,
                     operation: Operation::Branch {
                         condition: "plan".into(),
-                        probability_yes: 0.5,
                         yes: yes.clone(),
                         no: no.clone(),
                     },
@@ -1493,6 +1532,7 @@ mod tests {
         let graph = ExecutionGraph {
             roots: BTreeMap::from([(endpoint_id.clone(), root)]),
             nodes,
+            conditions: BTreeMap::from([("region".into(), 0.5), ("plan".into(), 0.5)]),
             edges: vec![],
             dependency_uses: vec![],
         };
@@ -1620,7 +1660,6 @@ mod tests {
                     source: None,
                     operation: Operation::Branch {
                         condition: "region".into(),
-                        probability_yes: 0.25,
                         yes: yes.clone(),
                         no: no.clone(),
                     },
@@ -1650,6 +1689,7 @@ mod tests {
         let graph = ExecutionGraph {
             roots: BTreeMap::from([(ep.clone(), root)]),
             nodes,
+            conditions: BTreeMap::from([("region".into(), 0.25)]),
             edges: vec![],
             dependency_uses: vec![],
         };
@@ -1688,6 +1728,167 @@ mod tests {
                 .any(|m| m.duration_ms == 8 && (m.probability - 0.75).abs() < 1e-12)
         );
         assert!(bounds.lower <= 0.75 && bounds.upper >= 0.75);
+    }
+    #[test]
+    fn shared_condition_is_decided_once_across_ordered_occurrences() {
+        use std::collections::BTreeMap;
+        use tailcheck_ir::{DependencyId, ResourceGroupId, WorkloadId};
+        let endpoint_id = EndpointId::new("shared").unwrap();
+        let workload = WorkloadId::new("w").unwrap();
+        let group = ResourceGroupId::new("g").unwrap();
+        let fast = DependencyId::new("fast").unwrap();
+        let fail = DependencyId::new("fail").unwrap();
+        let make_contract = |id, duration, outcome| tailcheck_contracts::DependencyContract {
+            id,
+            workload: workload.clone(),
+            load_rps: 1.0,
+            load_range: tailcheck_contracts::LoadRange {
+                min_rps: 0.0,
+                max_rps: 2.0,
+            },
+            load_assumptions: None,
+            resource_group: group.clone(),
+            provenance: tailcheck_contracts::Provenance::Synthetic {
+                source: "test".into(),
+            },
+            measurement: tailcheck_contracts::MeasurementMetadata {
+                window: "test".into(),
+                sample_count: 0,
+                observed_load: tailcheck_contracts::LoadRange {
+                    min_rps: 0.0,
+                    max_rps: 2.0,
+                },
+                expires_at: None,
+            },
+            outcomes: vec![tailcheck_contracts::OutcomePoint(duration, 1.0, outcome)],
+        };
+        let ids = [
+            "root", "branch.0", "branch.1", "call.0.y", "call.0.n", "call.1.y", "call.1.n",
+        ]
+        .map(|id| NodeId::new(id).unwrap());
+        let root = ids[0].clone();
+        let branch0 = ids[1].clone();
+        let branch1 = ids[2].clone();
+        let call0y = ids[3].clone();
+        let call0n = ids[4].clone();
+        let call1y = ids[5].clone();
+        let call1n = ids[6].clone();
+        let node = |id: NodeId, operation| tailcheck_ir::Node {
+            id,
+            source: None,
+            operation,
+        };
+        let nodes = BTreeMap::from([
+            (
+                root.clone(),
+                node(
+                    root.clone(),
+                    Operation::Sequential {
+                        children: vec![branch0.clone(), branch1.clone()],
+                    },
+                ),
+            ),
+            (
+                branch0.clone(),
+                node(
+                    branch0.clone(),
+                    Operation::Branch {
+                        condition: "region".into(),
+                        yes: call0y.clone(),
+                        no: call0n.clone(),
+                    },
+                ),
+            ),
+            (
+                branch1.clone(),
+                node(
+                    branch1.clone(),
+                    Operation::Branch {
+                        condition: "region".into(),
+                        yes: call1y.clone(),
+                        no: call1n.clone(),
+                    },
+                ),
+            ),
+            (
+                call0y.clone(),
+                node(
+                    call0y,
+                    Operation::Call {
+                        contract: fast.clone(),
+                    },
+                ),
+            ),
+            (
+                call0n.clone(),
+                node(
+                    call0n,
+                    Operation::Call {
+                        contract: fail.clone(),
+                    },
+                ),
+            ),
+            (
+                call1y.clone(),
+                node(
+                    call1y,
+                    Operation::Call {
+                        contract: fast.clone(),
+                    },
+                ),
+            ),
+            (
+                call1n.clone(),
+                node(
+                    call1n,
+                    Operation::Call {
+                        contract: fail.clone(),
+                    },
+                ),
+            ),
+        ]);
+        let graph = ExecutionGraph {
+            roots: BTreeMap::from([(endpoint_id.clone(), root)]),
+            nodes,
+            conditions: BTreeMap::from([("region".into(), 0.25)]),
+            edges: vec![],
+            dependency_uses: vec![],
+        };
+        let contracts = ContractSet {
+            workloads: BTreeMap::new(),
+            resource_groups: BTreeMap::new(),
+            dependencies: BTreeMap::from([
+                (fast.clone(), make_contract(fast, 2, Outcome::Success)),
+                (fail.clone(), make_contract(fail, 5, Outcome::TerminalError)),
+            ]),
+            endpoints: BTreeMap::new(),
+        };
+        let slo = EndpointSlo {
+            workload,
+            deadline_ms: 10,
+            max_miss_probability: 0.5,
+        };
+        let (result, _) = evaluate_endpoint(
+            &endpoint_id,
+            &slo,
+            &graph,
+            &contracts,
+            Some(Dependence::Independent),
+            Limits::default(),
+        )
+        .unwrap();
+        assert_eq!(result.masses.len(), 2);
+        assert!(result.masses.iter().any(|m| {
+            m.duration_ms == 4
+                && m.outcome == Outcome::Success
+                && (m.probability - 0.25).abs() < 1e-12
+        }));
+        assert!(result.masses.iter().any(|m| {
+            m.duration_ms == 5
+                && m.outcome == Outcome::TerminalError
+                && (m.probability - 0.75).abs() < 1e-12
+        }));
+        assert!(!result.masses.iter().any(|m| m.duration_ms == 7));
     }
     #[test]
     fn independent_enumeration_is_an_oracle_for_two_call_sequence() {
