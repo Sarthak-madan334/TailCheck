@@ -950,6 +950,40 @@ mod tests {
         Pmf::new(masses).unwrap()
     }
 
+    fn evaluate_manual_graph(
+        root: NodeId,
+        nodes: BTreeMap<NodeId, tailcheck_ir::Node>,
+        limits: Limits,
+    ) -> Result<(Pmf, ProbabilityBounds), AnalysisError> {
+        let endpoint = EndpointId::new("resource_limit_endpoint").unwrap();
+        let workload = tailcheck_ir::WorkloadId::new("resource_limit_workload").unwrap();
+        let graph = ExecutionGraph {
+            roots: BTreeMap::from([(endpoint.clone(), root)]),
+            nodes,
+            conditions: BTreeMap::new(),
+            edges: vec![],
+            dependency_uses: vec![],
+        };
+        let contracts = ContractSet {
+            workloads: BTreeMap::new(),
+            resource_groups: BTreeMap::new(),
+            dependencies: BTreeMap::new(),
+            endpoints: BTreeMap::new(),
+        };
+        evaluate_endpoint(
+            &endpoint,
+            &EndpointSlo {
+                workload,
+                deadline_ms: 10,
+                max_miss_probability: 0.1,
+            },
+            &graph,
+            &contracts,
+            Some(Dependence::Independent),
+            limits,
+        )
+    }
+
     // Small reference model: enumerate raw atoms and aggregate exact f64 fixture weights.
     // It deliberately does not call Pmf constructors, composition, mixing, or retry helpers.
     fn oracle_add(distribution: &mut ExactDistribution, key: (u64, Outcome), p: f64) {
@@ -1162,6 +1196,239 @@ mod tests {
                 Some(Dependence::Independent),
                 limits
             ),
+            Err(AnalysisError::WorkLimit)
+        );
+    }
+
+    #[test]
+    fn support_and_intermediate_limits_accept_exact_budget_and_reject_overflow() {
+        let left = pmf(vec![
+            Mass {
+                duration_ms: 1,
+                outcome: Outcome::Success,
+                probability: 0.5,
+            },
+            Mass {
+                duration_ms: 2,
+                outcome: Outcome::Success,
+                probability: 0.5,
+            },
+        ]);
+        let right = pmf(vec![Mass {
+            duration_ms: 3,
+            outcome: Outcome::Success,
+            probability: 1.0,
+        }]);
+        let exact_limit = Limits {
+            max_support: 2,
+            max_intermediate: 2,
+            max_operations: 10,
+            max_work: 2,
+        };
+        assert!(
+            left.compose(
+                &right,
+                Completion::Sequential,
+                Some(Dependence::Independent),
+                exact_limit,
+            )
+            .is_ok()
+        );
+        for limits in [
+            Limits {
+                max_support: 1,
+                ..exact_limit
+            },
+            Limits {
+                max_intermediate: 1,
+                ..exact_limit
+            },
+        ] {
+            assert!(matches!(
+                left.compose(
+                    &right,
+                    Completion::Sequential,
+                    Some(Dependence::Independent),
+                    limits,
+                ),
+                Err(AnalysisError::SupportLimit {
+                    needed: 2,
+                    limit: 1
+                })
+            ));
+        }
+        assert_eq!(
+            left.compose(
+                &right,
+                Completion::Sequential,
+                Some(Dependence::Independent),
+                Limits {
+                    max_work: 1,
+                    ..exact_limit
+                },
+            ),
+            Err(AnalysisError::WorkLimit)
+        );
+    }
+
+    #[test]
+    fn repeat_and_retry_stop_at_the_cumulative_work_budget() {
+        let success = pmf(vec![Mass {
+            duration_ms: 1,
+            outcome: Outcome::Success,
+            probability: 1.0,
+        }]);
+        let retryable = pmf(vec![Mass {
+            duration_ms: 1,
+            outcome: Outcome::RetryableError,
+            probability: 1.0,
+        }]);
+        let within_budget = Limits {
+            max_work: 2,
+            ..Limits::default()
+        };
+        {
+            let _scope = WorkScope(ENDPOINT_WORK.with(|counter| counter.replace(Some((0, 2)))));
+            assert!(repeat_pmf(success.clone(), 2, RepeatMode::Serial, within_budget).is_ok());
+        }
+        {
+            let _scope = WorkScope(ENDPOINT_WORK.with(|counter| counter.replace(Some((0, 1)))));
+            assert_eq!(
+                repeat_pmf(
+                    success,
+                    2,
+                    RepeatMode::Serial,
+                    Limits {
+                        max_work: 1,
+                        ..Limits::default()
+                    }
+                ),
+                Err(AnalysisError::WorkLimit)
+            );
+        }
+        {
+            let _scope = WorkScope(ENDPOINT_WORK.with(|counter| counter.replace(Some((0, 2)))));
+            assert!(
+                retry_pmf(
+                    retryable.clone(),
+                    2,
+                    0,
+                    &[Outcome::RetryableError],
+                    None,
+                    within_budget,
+                )
+                .is_ok()
+            );
+        }
+        {
+            let _scope = WorkScope(ENDPOINT_WORK.with(|counter| counter.replace(Some((0, 1)))));
+            assert_eq!(
+                retry_pmf(
+                    retryable,
+                    2,
+                    0,
+                    &[Outcome::RetryableError],
+                    None,
+                    Limits {
+                        max_work: 1,
+                        ..Limits::default()
+                    },
+                ),
+                Err(AnalysisError::WorkLimit)
+            );
+        }
+    }
+
+    #[test]
+    fn operation_limit_and_manual_graph_failures_are_explicit() {
+        let root = NodeId::new("root").unwrap();
+        let unknown = tailcheck_ir::Node {
+            id: root.clone(),
+            source: None,
+            operation: Operation::Unknown {
+                reason: "test-only unsupported operation".into(),
+            },
+        };
+        assert!(matches!(
+            evaluate_manual_graph(
+                root.clone(),
+                BTreeMap::from([(root.clone(), unknown.clone())]),
+                Limits {
+                    max_operations: 2,
+                    ..Limits::default()
+                }
+            ),
+            Err(AnalysisError::Unsupported(_))
+        ));
+        assert_eq!(
+            evaluate_manual_graph(
+                root.clone(),
+                BTreeMap::from([(root.clone(), unknown)]),
+                Limits {
+                    max_operations: 1,
+                    ..Limits::default()
+                }
+            ),
+            Err(AnalysisError::WorkLimit)
+        );
+
+        let missing = NodeId::new("missing_child").unwrap();
+        let incomplete = tailcheck_ir::Node {
+            id: root.clone(),
+            source: None,
+            operation: Operation::Sequential {
+                children: vec![missing],
+            },
+        };
+        assert!(matches!(
+            evaluate_manual_graph(
+                root.clone(),
+                BTreeMap::from([(root, incomplete)]),
+                Limits::default()
+            ),
+            Err(AnalysisError::MissingReference(_))
+        ));
+    }
+
+    #[test]
+    fn recursive_manual_graph_stops_at_the_depth_guard() {
+        let make_chain = |depth: usize| {
+            let mut nodes = BTreeMap::new();
+            for index in 0..depth {
+                let id = NodeId::new(format!("node{index}")).unwrap();
+                let child = NodeId::new(format!("node{}", index + 1)).unwrap();
+                nodes.insert(
+                    id.clone(),
+                    tailcheck_ir::Node {
+                        id,
+                        source: None,
+                        operation: Operation::Sequential {
+                            children: vec![child],
+                        },
+                    },
+                );
+            }
+            let leaf = NodeId::new(format!("node{depth}")).unwrap();
+            nodes.insert(
+                leaf.clone(),
+                tailcheck_ir::Node {
+                    id: leaf.clone(),
+                    source: None,
+                    operation: Operation::Unknown {
+                        reason: "depth probe".into(),
+                    },
+                },
+            );
+            (NodeId::new("node0").unwrap(), nodes)
+        };
+        let (root, at_limit) = make_chain(128);
+        assert!(matches!(
+            evaluate_manual_graph(root, at_limit, Limits::default()),
+            Err(AnalysisError::Unsupported(_))
+        ));
+        let (root, over_limit) = make_chain(129);
+        assert_eq!(
+            evaluate_manual_graph(root, over_limit, Limits::default()),
             Err(AnalysisError::WorkLimit)
         );
     }

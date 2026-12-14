@@ -619,6 +619,42 @@ mod tests {
         assert!(value["endpoints"][0]["latency_miss_upper"].is_number());
         let _ = fs::remove_file(path);
     }
+
+    #[test]
+    fn analysis_resource_limit_cannot_produce_a_certified_verdict() {
+        let path = std::env::temp_dir().join(format!(
+            "tailcheck-analyze-work-limit-{}.toml",
+            std::process::id()
+        ));
+        fs::write(&path, STARTER).unwrap();
+        let mut output = Vec::new();
+        let code = execute(
+            Args {
+                format: Format::Json,
+                command: Command::Analyze {
+                    config: path.clone(),
+                    assume_independent: true,
+                    max_support: 100_000,
+                    max_intermediate: 100_000,
+                    max_operations: 100_000,
+                    max_work: 0,
+                },
+            },
+            &mut output,
+        );
+        assert_eq!(code, 2);
+        let value: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(value["endpoints"][0]["verdict"], "INCONCLUSIVE");
+        assert_ne!(value["endpoints"][0]["verdict"], "PASS");
+        assert_ne!(value["endpoints"][0]["verdict"], "FAIL");
+        assert!(
+            value["endpoints"][0]["diagnostics"][0]
+                .as_str()
+                .unwrap()
+                .contains("WorkLimit")
+        );
+        let _ = fs::remove_file(path);
+    }
     #[test]
     fn certified_arithmetic_can_pass_with_explicit_assumption() {
         let path = std::env::temp_dir().join(format!(
