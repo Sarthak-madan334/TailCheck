@@ -155,3 +155,22 @@ pub(super) fn check_nesting(input: &str, max: usize) -> Result<(), usize> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::check_nesting;
+
+    #[test]
+    fn nesting_guard_accepts_boundary_and_rejects_one_more_level() {
+        let at_limit = format!("{}0{}", "[".repeat(128), "]".repeat(128));
+        assert_eq!(check_nesting(&at_limit, 128), Ok(()));
+
+        let over_limit = format!("{}0{}", "[".repeat(129), "]".repeat(129));
+        assert_eq!(check_nesting(&over_limit, 128), Err(128));
+    }
+
+    #[test]
+    fn nesting_guard_ignores_brackets_in_strings_and_comments() {
+        assert_eq!(check_nesting("value=\"[[[\" # [[[", 0), Ok(()));
+    }
+}

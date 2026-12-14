@@ -106,16 +106,121 @@ contract="product"
         assert!(e.iter().any(|d| d.code == "TCDSL_UNSUPPORTED"));
     }
     #[test]
-    fn rejects_oversized_or_deep_input() {
-        let e = parse_str_with_limits(
-            VALID,
+    fn byte_limit_accepts_exact_boundary_and_rejects_one_more_byte() {
+        let byte_limit = Limits::default().max_bytes;
+        let mut at_limit = VALID.to_owned();
+        at_limit.push_str("\n#");
+        at_limit.push_str(&"x".repeat(byte_limit - at_limit.len()));
+        assert_eq!(at_limit.len(), byte_limit);
+        assert!(parse_str(&at_limit).is_ok());
+
+        let mut over_limit = at_limit;
+        over_limit.push('x');
+        let errors = parse_str(&over_limit).unwrap_err();
+        assert_eq!(errors[0].code, "TCDSL_LIMIT");
+        assert!(
+            errors[0]
+                .message
+                .contains(&format!("{} bytes", byte_limit + 1))
+        );
+    }
+
+    #[test]
+    fn operation_node_limit_accepts_exact_graph_size_and_rejects_one_less() {
+        assert!(
+            parse_str_with_limits(
+                VALID,
+                Limits {
+                    max_nodes: 1,
+                    ..Limits::default()
+                }
+            )
+            .is_ok()
+        );
+
+        let two_operations = format!(
+            "{VALID}\n[[endpoints.checkout.operations]]\nkind=\"call\"\ncontract=\"product\"\n"
+        );
+        assert!(
+            parse_str_with_limits(
+                &two_operations,
+                Limits {
+                    max_nodes: 3,
+                    ..Limits::default()
+                }
+            )
+            .is_ok()
+        );
+        let errors = parse_str_with_limits(
+            &two_operations,
             Limits {
-                max_bytes: 10,
+                max_nodes: 2,
                 ..Limits::default()
             },
         )
         .unwrap_err();
-        assert_eq!(e[0].code, "TCDSL_LIMIT");
+        assert!(errors.iter().any(|error| {
+            error.code == "TCDSL_LIMIT" && error.message.contains("3 nodes; limit is 2")
+        }));
+
+        let many_operations = format!(
+            "{VALID}\n{}",
+            (0..999)
+                .map(|_| "[[endpoints.checkout.operations]]\nkind=\"call\"\ncontract=\"product\"\n")
+                .collect::<String>()
+        );
+        let errors = parse_str_with_limits(
+            &many_operations,
+            Limits {
+                max_nodes: 1_000,
+                ..Limits::default()
+            },
+        )
+        .unwrap_err();
+        assert!(errors.iter().any(|error| {
+            error.code == "TCDSL_LIMIT" && error.message.contains("1001 nodes; limit is 1000")
+        }));
+    }
+
+    #[test]
+    fn missing_dependency_reference_fails_validation() {
+        let errors =
+            parse_str(&VALID.replace("contract=\"product\"", "contract=\"missing\"")).unwrap_err();
+        assert!(
+            errors.iter().any(|error| {
+                error.code == "TCDSL_REFERENCE" && error.message.contains("missing")
+            })
+        );
+    }
+
+    #[test]
+    fn invalid_identifiers_and_non_finite_probability_masses_are_rejected() {
+        let invalid_identifier =
+            VALID.replace("[dependencies.product]", "[dependencies.\"../product\"]");
+        let errors = parse_str(&invalid_identifier).unwrap_err();
+        assert!(errors.iter().any(|error| error.code == "TCDSL_ID"));
+
+        let non_finite_mass = VALID.replace("0.005", "nan");
+        let errors = parse_str(&non_finite_mass).unwrap_err();
+        assert!(errors.iter().any(|error| error.code == "TCC014"));
+    }
+
+    #[test]
+    fn nesting_limit_rejects_deep_toml_before_deserialization() {
+        let deeply_nested = format!(
+            "schema_version=1\nvalue={}",
+            "[".repeat(129) + "0" + &"]".repeat(129)
+        );
+        let errors = parse_str_with_limits(
+            &deeply_nested,
+            Limits {
+                max_nesting: 128,
+                ..Limits::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(errors[0].code, "TCDSL_LIMIT");
+        assert!(errors[0].message.contains("nesting exceeds limit 128"));
     }
     #[test]
     fn strict_schema_reports_unknown_fields() {
