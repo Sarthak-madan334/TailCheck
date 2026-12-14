@@ -21,6 +21,10 @@ Keep changes within the milestone being implemented. Read the relevant design do
 
 The workspace declares Rust 1.85 as its minimum supported version in the root manifest. CI currently uses the latest stable Rust toolchain. `Cargo.lock` and `--locked` keep dependency resolution fixed; they do not pin the compiler. When reproducing a CI run exactly, use the Rust version reported by that run.
 
+## Dependency updates
+
+Update dependencies intentionally with `cargo update` or a targeted `cargo update -p <package>`, then review and commit the resulting `Cargo.lock` changes with the manifest changes. Run the locked verification commands above after updating. Do not regenerate or modify the lockfile as part of routine checks; CI uses `--locked` and will fail if dependency resolution would change it.
+
 ## Review checklist
 
 A review should check error paths, resource caps, deterministic output, path handling, probability validation, and whether evidence load matches the estimated offered load. For semantic changes, include small hand-checkable fixtures and explain the assumptions. Never describe an estimate as a proof or an M1 validation result as SLO compliance.
