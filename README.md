@@ -4,7 +4,7 @@
 
 TailCheck is a local Rust tool for validating load-scoped performance contracts and analyzing supported operation graphs. It provides conditional SLO verdicts for explicitly independent execution, a shared resource-group slowdown model for direct-call fan-out, and unrestricted bounds for direct-call sequences and fan-out.
 
-**Status:** M1-M3 are implemented for the documented support. M3 provides capped finite joint-LP bounds for direct-call graphs, conservative Fréchet fallbacks for larger graphs, and shared slowdown-state analysis for root `parallel_all` graphs, including dependencies affected by multiple resource groups. Unsupported nested dependence shapes return explicit diagnostics. Results are conditional on supplied contract evidence and the selected analysis tier.
+**Status:** M1-M4 are implemented for the documented support. M3 provides capped finite joint-LP bounds for direct-call graphs, conservative Fréchet fallbacks for larger graphs, and shared slowdown-state analysis for root `parallel_all` graphs, including dependencies affected by multiple resource groups. M4 compares immutable Git revisions and reports modeled endpoint risk changes; unsupported nested dependence shapes return explicit diagnostics. Results are conditional on supplied contract evidence and the selected analysis tier.
 
 ## Why
 
@@ -14,14 +14,17 @@ Functional tests can pass while changes add fan-out, serial calls, retries or a 
 
 The example in [demo](doc/DEMO.md) illustrates a proposed conditional risk calculation. It is a design fixture, not a result from the current analyzer.
 
-## Planned capabilities
+## Implemented capabilities
 
-- Versioned TOML DSL and execution IR (M1-M4).
+- Versioned TOML DSL and execution IR (M1-M2).
 - Outcome-aware analysis with independent, resource-group and unrestricted dependence tiers.
 - Git diff, blast radius, JSON and CI exit codes.
-- Later: restricted Python/replay (M5), telemetry/queue estimates (M6), repair evaluation (M7).
 
-The CLI implements `init`, `validate`, and `analyze`. Select `--dependence-tier independent` only when independence is justified; use `--dependence-tier resource-group` for a root `parallel_all` whose dependencies declare shared slowdown states and conditional outcomes; use `--dependence-tier unrestricted` for a root sequence or `parallel_all` of direct calls. Small finite joint supports use a capped LP with checked dual bounds; larger supports use conservative Fréchet/union bounds. The legacy `--assume-independent` flag remains supported. Unsupported dependence shapes return an explicit diagnostic. Git diff remains planned.
+## Later milestones
+
+- Restricted Python/replay (M5), telemetry/queue estimates (M6), and repair evaluation (M7).
+
+The CLI implements `init`, `validate`, `analyze`, and Git revision comparison. Select `--dependence-tier independent` only when independence is justified; use `--dependence-tier resource-group` for a root `parallel_all` whose dependencies declare shared slowdown states and conditional outcomes; use `--dependence-tier unrestricted` for a root sequence or `parallel_all` of direct calls. Small finite joint supports use a capped LP with checked dual bounds; larger supports use conservative Fréchet/union bounds. The legacy `--assume-independent` flag remains supported. Unsupported dependence shapes return an explicit diagnostic. Git comparison analyzes versioned configuration snapshots and never executes target-repository code.
 
 ## Architecture
 
@@ -41,4 +44,4 @@ Results depend on supported behavior, valid distributions, matched load and depe
 
 ## Current implementation status
 
-The analyzer preserves outcomes and applies configurable resource limits. Independent analysis uses outward-rounded probability bounds. Unrestricted analysis supports a call or a root sequence/`parallel_all` of direct calls, using checked finite joint LPs when within limits and conservative Fréchet/union bounds otherwise. Resource-group analysis supports direct-call root `parallel_all` graphs, conditional distributions over up to four resource-group factors per dependency, and conservative event bounds when dependencies span multiple groups. Other dependent nested graphs are explicitly unsupported. Queueing, Git revision analysis, Python parsing, telemetry, replay, and repair remain later work.
+The analyzer preserves outcomes and applies configurable resource limits. Independent analysis uses outward-rounded probability bounds. Unrestricted analysis supports a call or a root sequence/`parallel_all` of direct calls, using checked finite joint LPs when within limits and conservative Fréchet/union bounds otherwise. Resource-group analysis supports direct-call root `parallel_all` graphs, conditional distributions over up to four resource-group factors per dependency, and conservative event bounds when dependencies span multiple groups. M4 compares Git revisions for the supported configuration snapshots and emits endpoint regression classifications. Other dependent nested graphs are explicitly unsupported. Queueing, Python parsing, telemetry, replay, and repair remain later work.
