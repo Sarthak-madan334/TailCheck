@@ -1,0 +1,60 @@
+name: Release binaries
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+          - os: windows-latest
+          - os: macos-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - run: cargo build --locked --release -p tailcheck-cli
+
+      - name: Package and upload Unix release asset
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/tailcheck-release"
+          mkdir -p "$stage"
+          cp target/release/tailcheck README.md LICENSE "$stage/"
+          os="$(printf '%s' "$RUNNER_OS" | tr '[:upper:]' '[:lower:]')"
+          arch="$(printf '%s' "$RUNNER_ARCH" | tr '[:upper:]' '[:lower:]')"
+          asset="tailcheck-${GITHUB_REF_NAME}-${os}-${arch}.tar.gz"
+          tar -czf "$asset" -C "$stage" .
+          shasum -a 256 "$asset" > "$asset.sha256"
+          gh release upload "$GITHUB_REF_NAME" "$asset" "$asset.sha256" --clobber
+
+      - name: Package and upload Windows release asset
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $binary = "target/release/tailcheck.exe"
+          $stage = Join-Path $env:RUNNER_TEMP "tailcheck-release"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item $binary (Join-Path $stage (Split-Path $binary -Leaf))
+          Copy-Item README.md, LICENSE (Join-Path $stage ".")
+          $asset = "tailcheck-$env:GITHUB_REF_NAME-windows-$($env:RUNNER_ARCH.ToLowerInvariant()).zip"
+          Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $asset -Force
+          $hash = (Get-FileHash -Algorithm SHA256 $asset).Hash.ToLowerInvariant()
+          "$hash  $asset" | Set-Content -NoNewline -Encoding ascii "$asset.sha256"
+          gh release upload $env:GITHUB_REF_NAME $asset "$asset.sha256" --clobber

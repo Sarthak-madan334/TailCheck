@@ -6,7 +6,7 @@ Proposed: Rust core, TOML first, load-scoped contracts, three dependence tiers, 
 
 ## Design
 
-Open: MIT license adoption; TailCheck registry name; tick/probability representation; failed/cancelled policy; parser/version; MSRV; dirty-tree policy; schema unknown-key behavior.
+Open: TailCheck registry name; tick/probability representation; failed/cancelled policy; parser/version; dirty-tree policy; schema unknown-key behavior.
 
 ## Acceptance and status
 
@@ -19,7 +19,19 @@ The first implementation uses Rust, a Cargo workspace, strict TOML schema versio
 
 ## Open decisions
 
-The license remains unadopted. Schema evolution policy, exact meaning of background traffic, measurement expiry enforcement, serialization stability, and future probability arithmetic need explicit decisions before release. The current expected-load estimate for branches and mixtures is a structural approximation and must not be reused as a queueing model.
+Schema evolution policy, exact meaning of background traffic, measurement expiry enforcement, serialization stability, and future probability arithmetic need explicit decisions before release. The current expected-load estimate for branches and mixtures is a structural approximation and must not be reused as a queueing model.
+
+## Decision: MIT license and binary distribution
+
+**Problem:** Workspace packages are intentionally unpublished and cannot be published as a dependent crates.io workspace. The project also lacked a license declaration and installable release artifact.
+
+**Options considered:** Publish the Rust crates as a coordinated registry release; or distribute the CLI as a standalone binary with its source available in this repository.
+
+**Decision:** Use the MIT license and distribute tagged standalone binaries through GitHub Releases. Keep implementation crates `publish = false`; users can also install the CLI from source with Cargo.
+
+**Evidence:** The workspace dependency graph contains internal crates not published to crates.io. A standalone binary avoids an unsupported partial registry publication while preserving the local CLI workflow.
+
+**Consequences:** Release assets are produced for x64 Linux, x64 Windows and the architecture of the macOS hosted runner. Release publication must wait for the PR checks and release workflow to succeed. The TailCheck crate name is not reserved and crates.io publishing is not part of this release.
 
 ## Decision record format
 

@@ -21,4 +21,4 @@ Without a dependence assumption, the probability that either dependency is slow 
 
 ## Running and interpreting
 
-The fixture describes the intended analysis demonstration. The M1 CLI currently validates schema and load ranges only. It does not reproduce the risk interval above. Run `tailcheck validate` to check input structure, and treat the arithmetic here as a design example until the later verifier exists.
+The fixture is a synthetic arithmetic walkthrough, not observed production evidence. To see the current tool's independent-tier analysis of the configuration, run `tailcheck analyze --config examples/valid/checkout_regression.toml --dependence-tier unrestricted`. The CLI computes only the supported model for this fixture; it does not simulate real traffic or establish that the synthetic distributions apply in production. The independent-tier point estimate in the design section is illustrative and is not a substitute for the robust bounds.
