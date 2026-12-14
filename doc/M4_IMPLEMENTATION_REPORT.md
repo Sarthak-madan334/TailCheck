@@ -7,7 +7,7 @@
 - Added differential risk intervals with outward-rounded subtraction, compatible-assumption checks, load diagnostics, unsupported/inconclusive handling, and the required aggregate exit precedence.
 - Preserved M3 conservatism for measured/empirical distributions and unmodeled workload profiles by widening risk bounds to `[0, 1]`.
 - Added bounded, fixed-argument Git subprocess execution with isolated environment, disabled prompts/global config, output caps, timeout, safe relative config paths, and no checkout/worktree writes.
-- Added a read-only `pull_request` GitHub Actions diagnostic workflow using pinned actions, the `checkout_regression.toml` sample, and event SHAs passed through environment variables.
+- Added a read-only `pull_request` GitHub Actions diagnostic workflow using pinned actions, the passing `single_dependency.toml` sample, and event SHAs passed through environment variables.
 - Documented command behavior and current limitations in `CLI_SPECIFICATION.md` and `GIT_DIFF_ANALYSIS.md`.
 
 ## Maintainer review

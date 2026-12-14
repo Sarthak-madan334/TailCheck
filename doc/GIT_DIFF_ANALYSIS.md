@@ -33,4 +33,4 @@ JSON schema version 1 includes resolved hashes, changed files, semantic endpoint
 
 ## Known M4 limits
 
-The caller supplies config paths explicitly; the tool does not auto-discover them. Changed semantic nodes are summarized by endpoint-relative operation paths rather than source-line ranges. The repository workflow exercises the sample contract at `examples/valid/checkout_regression.toml` and prints JSON in the job log; it does not post comments or upload artifacts. Independent fixture/security coverage is still required before claiming full M4 readiness.
+The caller supplies config paths explicitly; the tool does not auto-discover them. Changed semantic nodes are summarized by endpoint-relative operation paths rather than source-line ranges. The repository workflow exercises the passing sample contract at `examples/valid/single_dependency.toml` and prints JSON in the job log; it does not post comments or upload artifacts. Independent fixture/security coverage is still required before claiming full M4 readiness.

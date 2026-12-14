@@ -24,5 +24,5 @@ jobs:
             --base "$BASE_SHA" \
             --head "$HEAD_SHA" \
             --merge-base \
-            --config examples/valid/checkout_regression.toml \
+            --config examples/valid/single_dependency.toml \
             --format json
