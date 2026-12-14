@@ -2333,7 +2333,7 @@ mod tests {
                 (
                     call.clone(),
                     tailcheck_ir::Node {
-                        id: call,
+                        id: call.clone(),
                         source: None,
                         operation: Operation::Call {
                             contract: dependency.clone(),
