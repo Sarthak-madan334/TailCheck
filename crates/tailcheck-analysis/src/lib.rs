@@ -1032,7 +1032,9 @@ fn certified_joint_bound(
     }
     for (state_id, event_value) in objectives.iter().enumerate() {
         let mut state = state_id;
-        let mut terms = Vec::with_capacity(rhs.len());
+        // Each atom constraint contains the normalization dual plus at most
+        // one selected marginal per call; rhs may include every support row.
+        let mut terms = Vec::with_capacity(pmfs.len().saturating_add(1));
         terms.push((dual[0], 1.0));
         for (call_index, pmf) in pmfs.iter().enumerate() {
             let outcome_index = state % pmf.masses.len();
@@ -1070,51 +1072,64 @@ fn certified_joint_bound(
         ));
     }
 
+    // Enclose every dual left-hand-side sum with outward-rounded interval
+    // arithmetic. A heuristic `n * EPSILON` margin can understate the true
+    // accumulated error, especially for long sums and cancellation.
     let mut max_violation = 0.0f64;
     for (state_id, event_value) in objectives.iter().enumerate() {
         let mut state = state_id;
-        let mut lhs = dual_values[0];
-        let mut magnitude = lhs.abs();
+        let mut lhs_lower = dual_values[0];
+        let mut lhs_upper = dual_values[0];
         for (call_index, pmf) in pmfs.iter().enumerate() {
             let outcome_index = state % pmf.masses.len();
             state /= pmf.masses.len();
             if outcome_index + 1 < pmf.masses.len() {
                 let term = dual_values[row_offsets[call_index] + outcome_index];
-                lhs += term;
-                magnitude += term.abs();
+                lhs_lower = next_down(lhs_lower + term);
+                lhs_upper = next_up(lhs_upper + term);
             }
         }
-        if !lhs.is_finite() || !magnitude.is_finite() {
+        if !lhs_lower.is_finite() || !lhs_upper.is_finite() {
             return Err(AnalysisError::Unsupported(
                 "joint LP certificate overflowed".into(),
             ));
         }
-        let rounding_margin = next_up(magnitude * (pmfs.len() as f64 + 2.0) * f64::EPSILON);
-        let violation = if maximize_event {
-            *event_value - lhs
+        let violation_upper = if maximize_event {
+            if lhs_lower >= *event_value {
+                0.0
+            } else {
+                next_up(*event_value - lhs_lower)
+            }
         } else {
-            lhs - *event_value
+            if lhs_upper <= *event_value {
+                0.0
+            } else {
+                next_up(lhs_upper - *event_value)
+            }
         };
-        max_violation = max_violation.max(violation + rounding_margin);
+        max_violation = next_up(max_violation.max(violation_upper));
     }
-    let mut objective = 0.0f64;
-    let mut objective_magnitude = 0.0f64;
+    let mut objective_lower = 0.0f64;
+    let mut objective_upper = 0.0f64;
     for (coefficient, value) in rhs.iter().zip(&dual_values) {
-        let term = coefficient * value;
-        objective += term;
-        objective_magnitude += term.abs();
+        let product = coefficient * value;
+        if !product.is_finite() {
+            return Err(AnalysisError::Unsupported(
+                "joint LP certificate objective overflowed".into(),
+            ));
+        }
+        objective_lower = next_down(objective_lower + next_down(product));
+        objective_upper = next_up(objective_upper + next_up(product));
     }
-    if !objective.is_finite() || !objective_magnitude.is_finite() {
+    if !objective_lower.is_finite() || !objective_upper.is_finite() {
         return Err(AnalysisError::Unsupported(
             "joint LP certificate objective overflowed".into(),
         ));
     }
-    let objective_margin = next_up(objective_magnitude * (rhs.len() as f64 + 2.0) * f64::EPSILON);
-    let margin = next_up(max_violation.max(0.0) + objective_margin);
     let bound = if maximize_event {
-        next_up(objective + margin).min(1.0)
+        next_up(objective_upper + max_violation).min(1.0)
     } else {
-        next_down(objective - margin).max(0.0)
+        next_down(objective_lower - max_violation).max(0.0)
     };
     if !bound.is_finite() {
         return Err(AnalysisError::Unsupported(
@@ -2136,6 +2151,59 @@ mod tests {
         assert!(bounds.deadline_miss.upper >= 0.4);
         assert!(bounds.deadline_miss.upper < 0.41);
         assert!(bounds.latency_miss.upper < 0.41);
+    }
+
+    #[test]
+    fn unrestricted_joint_lp_matches_independent_two_event_frechet_oracle() {
+        // For two Bernoulli events with marginals p and q, the exact feasible
+        // intersection is [max(0,p+q-1), min(p,q)] and union is
+        // [max(p,q), min(1,p+q)]. These formulas are independent of the LP.
+        let probabilities = [0.0, 0.25, 0.5, 0.75, 1.0];
+        for p in probabilities {
+            for q in probabilities {
+                let bernoulli = |low_ms, high_ms, probability| {
+                    Pmf::new(vec![
+                        Mass {
+                            duration_ms: low_ms,
+                            outcome: Outcome::Success,
+                            probability: 1.0 - probability,
+                        },
+                        Mass {
+                            duration_ms: high_ms,
+                            outcome: Outcome::Success,
+                            probability,
+                        },
+                    ])
+                    .unwrap()
+                };
+                let pmfs = [bernoulli(1, 6, p), bernoulli(2, 7, q)];
+                let intersection = joint_event_bounds(
+                    &pmfs,
+                    |state| state.iter().all(|mass| mass.duration_ms > 5),
+                    Limits::default(),
+                )
+                .unwrap();
+                let intersection_exact = (p + q - 1.0).max(0.0);
+                let intersection_upper = p.min(q);
+                assert!(intersection.lower <= intersection_exact + 1e-12);
+                assert!(intersection.lower >= intersection_exact - 1e-12);
+                assert!(intersection.upper >= intersection_upper - 1e-12);
+                assert!(intersection.upper <= intersection_upper + 1e-12);
+
+                let union = joint_event_bounds(
+                    &pmfs,
+                    |state| state.iter().any(|mass| mass.duration_ms > 5),
+                    Limits::default(),
+                )
+                .unwrap();
+                let union_lower = p.max(q);
+                let union_exact_upper = (p + q).min(1.0);
+                assert!(union.lower <= union_lower + 1e-12);
+                assert!(union.lower >= union_lower - 1e-12);
+                assert!(union.upper >= union_exact_upper - 1e-12);
+                assert!(union.upper <= union_exact_upper + 1e-12);
+            }
+        }
     }
 
     #[test]

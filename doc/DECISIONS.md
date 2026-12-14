@@ -53,7 +53,7 @@ For each future decision, record the problem, options considered, selected optio
 
 **Evidence:** An independent exhaustive test enumerates all non-empty uniform supports for three Bernoulli event bits; the 20-call fixture yields bounds containing `[0.005, 0.10]`. The headline sequential fixture remains unsupported in unrestricted mode.
 
-**Consequences:** This analytical subset is sound and dependency-free, but M3 remains incomplete. Future joint optimization needs validated primal/dual certificates or an equally justified conservative method and strict size caps before it can issue narrow verdicts.
+**Status update:** The initial event-bound-only decision was superseded by the finite joint-LP implementation documented below. LPs are limited to supported direct-call shapes, require independently checked dual bounds, and fall back conservatively when state/work caps are exceeded.
 
 ## Decision: Certify finite joint LP bounds with checked duals
 
@@ -69,4 +69,4 @@ For each future decision, record the problem, options considered, selected optio
 
 **Decision:** Require explicit slowdown-state probability ranges, per-state conditional outcome PMFs, and `conditional_independence = true`. Validate the conditional mixture against the declared marginal, model conditional call-event unions within each group, and keep cross-group dependence unrestricted. Limit this tier to direct root parallel fan-out until broader operation semantics are available.
 
-**Consequences:** Invalid or incomplete slowdown models are rejected. Unsupported shapes return an explicit inconclusive/unsupported result instead of inferring a joint law.
+**Consequences:** Invalid or incomplete slowdown models are rejected. Dependencies can declare up to four resource-group factors; unknown cross-group relationships use conservative event extrema and Fréchet bounds. Unsupported shapes return an explicit inconclusive/unsupported result instead of inferring a joint law.

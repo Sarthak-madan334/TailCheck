@@ -36,3 +36,22 @@ fn slowdown_model_rejects_a_conditional_marginal_mismatch() {
             .any(|diagnostic| diagnostic.code == "TCC047")
     );
 }
+
+#[test]
+fn multi_group_model_rejects_an_incompatible_declared_marginal() {
+    let input = include_str!("../../../examples/valid/multi_resource_group_dependency.toml");
+    let incompatible = input.replace(
+        "outcomes = [[30, 0.98, \"success\"], [250, 0.02, \"success\"]]",
+        "outcomes = [[30, 0.99, \"success\"], [250, 0.01, \"success\"]]",
+    );
+    assert_ne!(
+        input, incompatible,
+        "fixture edit must match the baseline row"
+    );
+    let diagnostics = tailcheck_dsl::parse_str(&incompatible).unwrap_err();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "TCC047")
+    );
+}

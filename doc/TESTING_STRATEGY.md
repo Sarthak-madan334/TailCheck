@@ -2,7 +2,7 @@
 
 M1 includes unit tests for identifiers and graph cycles, probability normalization, DSL lowering and strict schema behavior, and CLI initialization. Integration fixtures cover the supported operation patterns and invalid configurations. Property tests exercise identifier serialization and path-like identifier rejection. CI runs format, compile, lint, test, and documentation checks across three operating systems.
 
-These tests are authored but have not run in the current environment because the Rust toolchain is missing. Their presence is not evidence of passing results. The required verification procedure is recorded in [M1 implementation report](M1_IMPLEMENTATION_REPORT.md).
+The M1 suite and workspace verification have been run locally using the Rust toolchain available through WSL. Results for the latest audit run are recorded in [M3 implementation report](M3_IMPLEMENTATION_REPORT.md). Hosted CI remains a separate check; tests cover only declared behaviors and do not establish agreement with production traffic.
 
 
 ## M1 checks
@@ -11,7 +11,7 @@ Unit tests cover ID validation, graph cycles, contract probability totals, parse
 
 ## Later correctness tests
 
-Probability analysis needs exact tiny-model oracles, edge cases at zero and one, and mass-preservation checks. Dependence bounds need exhaustive small joint distributions and tests that exact risk remains inside the reported interval. Git and parser tests need hostile paths, ambiguous matches, unsupported syntax, and resource exhaustion.
+Probability analysis uses an independent M2 enumerator, edge cases at zero and one, and mass-preservation checks. Dependence validation includes exhaustive small Bernoulli Fréchet cases and finite joint-LP comparisons to exact two-event intersection/union bounds over a probability grid. Resource-group validation includes a compatible multi-group mixture and rejection of an incompatible marginal. Extend these oracles as supported model sizes grow.
 
 ## CI and evidence
 
@@ -23,4 +23,4 @@ Deterministic tiny-model enumeration checks sequential and parallel composition,
 
 ## Current M3 unrestricted-bound evidence
 
-An independent finite enumeration covers every non-empty support of three Bernoulli event bits with uniform atom weights. For each resulting joint distribution, the union probability is checked against the event-marginal Fréchet/union interval. A separate 20-call synthetic fan-out fixture checks the `.5%` lower and `10%` upper headline bounds. Nested/sequential unrestricted inputs are tested to return unsupported rather than an independence result. This does not validate LP optimization or resource-group modeling because neither is implemented yet.
+An independent finite enumeration covers every non-empty support of three Bernoulli event bits with uniform atom weights. For each resulting joint distribution, the union probability is checked against the event-marginal Fréchet/union interval. A separate 20-call synthetic fan-out fixture checks the `.5%` lower and `10%` upper headline bounds. The LP is checked against exact two-event Bernoulli intersection and union formulas over a five-point marginal grid. Resource-group tests cover a shared slowdown case and multi-group marginal compatibility/rejection; they do not enumerate every latent-state law or validate empirical assumptions.

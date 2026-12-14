@@ -6,7 +6,7 @@ Results depend on workload, load, deployment, contract accuracy, outcome definit
 
 ## Design
 
-Initial Python is narrow; dynamic dispatch, broad framework injection, callbacks and unbounded loops unsupported. Finite LP grows exponentially. Numerical proof/solver assurance not implemented. Git matching can be ambiguous.
+Initial Python is narrow; dynamic dispatch, broad framework injection, callbacks and unbounded loops unsupported. Finite LP grows exponentially and uses hard state/work caps. The solver is not trusted as the bound: TailCheck checks dual feasibility and encloses certificate arithmetic with outward rounding. This validates arithmetic over binary floating-point inputs, not whether supplied contracts match production. Git matching can be ambiguous.
 
 ## Acceptance and status
 

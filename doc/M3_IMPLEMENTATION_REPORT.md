@@ -15,15 +15,15 @@ The M3 dependence engine implements shared slowdown-state modeling and capped jo
 
 ## Mathematical method
 
-For a finite joint model, each atom has a nonnegative probability mass; normalization and marginal equalities constrain the atom masses. Boolean endpoint deadline-miss, latency-miss and unsuccessful-event objectives are optimized separately. The lower bound is certified by a feasible dual of the minimization problem; the upper bound is certified by a feasible dual of the maximization problem. The implementation re-evaluates every dual inequality and objective and widens for floating-point residuals. Invalid, interrupted, non-optimal or unverifiable solves return an inconclusive diagnostic.
+For a finite joint model, each atom has a nonnegative probability mass; normalization and marginal equalities constrain the atom masses. Boolean endpoint deadline-miss, latency-miss and unsuccessful-event objectives are optimized separately. The lower bound is certified by a feasible dual of the minimization problem; the upper bound is certified by a feasible dual of the maximization problem. The implementation now encloses every dual left-hand sum and objective dot product with outward rounding after each floating-point operation. Small constraint violations are repaired by shifting the normalization dual variable, then the objective is widened in the safe direction. Invalid, interrupted, non-optimal or unverifiable solves return an inconclusive diagnostic.
 
 The resource-group tier models the mixture of conditional event risks over the declared state probability intervals. For a parallel-all root, conditional independence combines calls inside a group and state. When a dependency spans several groups, the implementation takes minimum and maximum conditional event risks across joint state assignments before applying Fréchet/union bounds. This is conservative and can be wide; no dependence between distinct resource groups is inferred.
 
 ## Independent evidence and fixtures
 
-- Small sequential finite-support test checks the dependent sum LP against the hand-derived `[0, 0.4]` event range.
+- Independent analytical oracle checks LP intersection and union bounds for all 25 pairs of Bernoulli marginals in `{0, .25, .5, .75, 1}`. A separate sequential finite-support case checks the dependent sum LP against the hand-derived `[0, 0.4]` event range.
 - Resource-group test checks two calls sharing a 2% slowdown state produce a 2% group miss interval, rather than an independence product.
-- TOML fixture demonstrates probability-range uncertainty; invalid fixture moves conditional mass to a duration that cannot preserve the declared marginal.
+- TOML fixtures demonstrate probability-range uncertainty and multi-group state factors. Invalid single- and multi-group cases move conditional mass so no allowed state mixture can preserve the declared marginal.
 - Existing independent enumeration, Fréchet enumeration, 20-call fan-out, sequential head/base fixtures, parser adversarial cases and CLI tests remain in the suite.
 - The 20-call fan-out preflights above the joint-state cap and uses the analytic `[0.5%, 10%]` fallback rather than allocating more than one million joint atoms.
 
@@ -49,7 +49,7 @@ The resource-group tier models the mixture of conditional event risks over the d
 - `cargo fmt --all -- --check`: passed.
 - `cargo check --workspace --all-targets --locked`: passed.
 - `cargo clippy --workspace --all-targets --locked -- -D warnings`: passed.
-- `cargo test --workspace --all-targets --locked`: passed, including 40 analysis unit tests, 14 CLI unit tests, contract validation, parser/example/strict-schema tests, and IR tests.
+- `cargo test --workspace --all-targets --locked`: passed, including 41 analysis unit tests, 14 CLI unit tests, contract validation, parser/example/strict-schema tests, and IR tests. Targeted LP-oracle and multi-group incompatibility tests also passed.
 - `cargo test --workspace --doc --locked`: passed.
 - `cargo build --workspace --release --locked`: passed.
 - `cargo doc --workspace --no-deps --locked`: passed.

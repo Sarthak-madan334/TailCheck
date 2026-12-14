@@ -10,7 +10,7 @@ Never execute source. Git fixed argv, sanitized environment, timeout/output cap.
 
 ## Acceptance and status
 
-Controls are requirements, not an audit claim. Establish private vulnerability reporting before release.
+Controls are requirements, not a complete security audit claim. The M3 review checked parser and analysis resource caps and ran `cargo audit` against the locked dependency graph; it did not assess future Git, Python, telemetry or repair surfaces. Establish private vulnerability reporting before release.
 
 
 ## Input and process boundaries
