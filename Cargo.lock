@@ -684,6 +684,7 @@ dependencies = [
  "tailcheck-contracts",
  "tailcheck-dsl",
  "tailcheck-ir",
+ "wait-timeout",
 ]
 
 [[package]]
