@@ -23,4 +23,15 @@ A review should check error paths, resource caps, deterministic output, path han
 
 ## Local checks
 
-Use `cargo fmt --all`, `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets`, and `cargo test --workspace`. The repository CI runs these checks across three operating systems. Update this section when the supported toolchain or commands change.
+Use the locked commands below before opening a pull request. `cargo fmt` does not resolve dependencies, so it does not take `--locked`.
+
+```sh
+cargo fmt --all -- --check
+cargo check --workspace --all-targets --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo doc --workspace --no-deps --locked
+cargo build --workspace --release --locked
+```
+
+CI runs formatting, check, Clippy, tests, and documentation on Linux, Windows, and macOS. It also runs the locked release build on Linux. Update this section when the supported toolchain or CI commands change.
