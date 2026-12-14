@@ -558,6 +558,9 @@ fn compare_endpoints(
 }
 
 fn interval_delta(base: ProbabilityBounds, head: ProbabilityBounds) -> [f64; 2] {
+    if base == head {
+        return [0.0, 0.0];
+    }
     [
         next_down(head.lower - base.upper),
         next_up(head.upper - base.lower),
@@ -725,6 +728,15 @@ mod tests {
         let change = interval_delta(base, head);
         assert!(change[0] <= 0.015);
         assert!(change[1] >= 0.02);
+    }
+
+    #[test]
+    fn identical_risk_bounds_have_no_spurious_regression_interval() {
+        let risk = ProbabilityBounds {
+            lower: 0.005,
+            upper: 0.005,
+        };
+        assert_eq!(interval_delta(risk, risk), [0.0, 0.0]);
     }
 
     #[test]
