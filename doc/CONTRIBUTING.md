@@ -24,3 +24,7 @@ A review should check error paths, resource caps, deterministic output, path han
 ## Local checks
 
 Use `cargo fmt --all`, `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets`, and `cargo test --workspace`. The repository CI runs these checks across three operating systems. Update this section when the supported toolchain or commands change.
+
+## Updating GitHub Actions
+
+Reference third-party actions by full commit SHA, with a comment naming the reviewed upstream release or ref. To update a pin, choose the intended upstream release, verify its tag or commit in the action's official repository, resolve the tag to its full commit SHA, and review the upstream change before editing the workflow. Keep `permissions` limited to what the workflow needs and disable checkout credential persistence unless a later step needs authenticated Git operations. Run the workflow checks after changing a pin. Do not replace a SHA with a mutable major-version or branch reference.
