@@ -242,27 +242,28 @@ impl Repository {
 }
 
 pub fn validate_relative_path(path: &Path) -> Result<String, GitError> {
-    if path.as_os_str().is_empty() || path.is_absolute() {
+    // Git tree paths always use `/`, while `Path` interprets separators using
+    // the host platform. Normalize first so Windows-style traversal is also
+    // rejected when this code runs on Unix (and vice versa).
+    let raw = path
+        .to_str()
+        .ok_or_else(|| GitError::InvalidPath("configuration path must be valid UTF-8".into()))?;
+    let text = raw.replace('\\', "/");
+    if text.is_empty() || text.starts_with('/') {
         return Err(GitError::InvalidPath(
             "configuration path must be repository-relative".into(),
         ));
     }
-    if path.components().next().is_none() {
+    let normalized = Path::new(&text);
+    if normalized.components().next().is_none()
+        || normalized
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
         return Err(GitError::InvalidPath(
-            "configuration path must name a file".into(),
+            "configuration path may not contain `.` or `..` path components".into(),
         ));
     }
-    for component in path.components() {
-        if !matches!(component, Component::Normal(_)) {
-            return Err(GitError::InvalidPath(
-                "configuration path may not contain `.` or `..` path components".into(),
-            ));
-        }
-    }
-    let text = path
-        .to_str()
-        .ok_or_else(|| GitError::InvalidPath("configuration path must be valid UTF-8".into()))?
-        .replace('\\', "/");
     if text.len() > 512 || text.contains(':') || text.contains('\0') {
         return Err(GitError::InvalidPath(
             "configuration path is too long or contains a forbidden character".into(),
@@ -318,8 +319,11 @@ mod tests {
     #[test]
     fn rejects_paths_that_escape_the_repository() {
         assert!(validate_relative_path(Path::new("../secret.toml")).is_err());
+        assert!(validate_relative_path(Path::new("..\\secret.toml")).is_err());
+        assert!(validate_relative_path(Path::new("folder\\..\\secret.toml")).is_err());
         assert!(validate_relative_path(Path::new(".")).is_err());
         assert!(validate_relative_path(Path::new("/tmp/secret.toml")).is_err());
+        assert!(validate_relative_path(Path::new("C:\\secret.toml")).is_err());
         assert_eq!(
             validate_relative_path(Path::new("configs/tailcheck.toml")).unwrap(),
             "configs/tailcheck.toml"
