@@ -21,6 +21,16 @@ Resolve both revisions to immutable commit IDs. Parse each revision independentl
 
 If node matching is ambiguous, report the ambiguity rather than selecting a convenient match. Keep Git invocation argument-based, bound execution time and output, sanitize environment variables, and treat repository content as untrusted. Shallow history, renamed files, submodules, dirty worktrees, and missing base revisions require explicit behavior.
 
-## M1 status
+## M4 CLI behavior
 
-The current implementation has no Git revision reader or diff command. These requirements belong to a later milestone and must be covered by isolated repository fixtures before release.
+`tailcheck diff --repo PATH --base REV --head REV [--merge-base] [--config FILE] [--base-config FILE] [--head-config FILE] [--dependence-tier TIER] [--format json]` reads committed blobs with Git plumbing commands. Revisions are immediately resolved to commit hashes. It does not check out revisions or inspect unstaged files. The same repository-relative config path is parsed independently from both commits by default; `--base-config` and `--head-config` support a config rename or location change. An absent or invalid config is an input error. `--merge-base` requires the merge base to exist locally and reports a shallow-history diagnostic otherwise.
+
+Git runs with fixed argument arrays, an empty inherited environment except `PATH` and Windows `SYSTEMROOT`, prompts disabled, a ten-second timeout, and bounded stdout. External diff and text conversion are disabled. Config paths reject absolute paths, drive prefixes and traversal. Changed files are parsed as NUL-delimited name-status records, including renames and spaces.
+
+The endpoint semantic fingerprint follows operation child edges and omits source spans and generated node IDs. Endpoint/SLO, operation, and referenced dependency contract changes are reported with affected dependency IDs. Head and base are analyzed under the same selected dependence tier. The reported change interval is `[head.lower - base.upper, head.upper - base.lower]`. Workload, load, deployment, provenance, SLO, and dependence assumption changes are labeled incompatible and do not produce a comparable regression verdict. Unmodeled workload profiles and unsupported graph shapes stay inconclusive/unsupported. The command reports added and removed endpoints explicitly.
+
+JSON schema version 1 includes resolved hashes, changed files, semantic endpoint changes, risk intervals, diagnostics, and the process exit code. Exit aggregation uses the documented precedence `3 > 1 > 4 > 2 > 0`. The pull-request workflow has read-only repository permission, uses `pull_request`, pinned actions, no secrets, and passes event SHAs through environment variables rather than interpolating them into shell syntax.
+
+## Known M4 limits
+
+The caller supplies config paths explicitly; the tool does not auto-discover them. Changed semantic nodes are summarized by endpoint-relative operation paths rather than source-line ranges. The repository workflow exercises the passing sample contract at `examples/valid/single_dependency.toml` and prints JSON in the job log; it does not post comments or upload artifacts. Independent fixture/security coverage is still required before claiming full M4 readiness.

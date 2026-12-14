@@ -15,6 +15,9 @@ use tailcheck_contracts::{DependencyContract, Provenance};
 use tailcheck_dsl::{ValidatedProject, parse_str};
 use tailcheck_ir::{Diagnostic, ExecutionGraph, Operation};
 
+mod diff;
+mod git;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "tailcheck",
@@ -66,6 +69,33 @@ pub enum Command {
         #[arg(long, default_value_t = 1_000_000)]
         max_work: usize,
     },
+    /// Compare two immutable Git revisions without modifying the worktree.
+    Diff {
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+        #[arg(long)]
+        base: String,
+        #[arg(long)]
+        head: String,
+        #[arg(long, help = "Compare from the selected revisions' merge base")]
+        merge_base: bool,
+        #[arg(long, default_value = "tailcheck.toml")]
+        config: PathBuf,
+        #[arg(long, help = "Base-revision config path (defaults to --config)")]
+        base_config: Option<PathBuf>,
+        #[arg(long, help = "Head-revision config path (defaults to --config)")]
+        head_config: Option<PathBuf>,
+        #[arg(long, value_enum, default_value = "unrestricted")]
+        dependence_tier: DependenceTier,
+        #[arg(long, default_value_t = 100_000)]
+        max_support: usize,
+        #[arg(long, default_value_t = 100_000)]
+        max_intermediate: usize,
+        #[arg(long, default_value_t = 100_000)]
+        max_operations: usize,
+        #[arg(long, default_value_t = 1_000_000)]
+        max_work: usize,
+    },
 }
 
 /// Executes a parsed command; return value is the documented process exit code.
@@ -101,7 +131,48 @@ pub fn execute(args: Args, out: &mut impl Write) -> u8 {
             args.format,
             out,
         ),
+        Command::Diff {
+            repo,
+            base,
+            head,
+            merge_base,
+            config,
+            base_config,
+            head_config,
+            dependence_tier,
+            max_support,
+            max_intermediate,
+            max_operations,
+            max_work,
+        } => diff::run(
+            diff::DiffOptions {
+                repo,
+                base,
+                head,
+                merge_base,
+                config,
+                base_config,
+                head_config,
+                tier: dependence_tier,
+                limits: Limits {
+                    max_support,
+                    max_intermediate,
+                    max_operations,
+                    max_work,
+                    max_joint_states: Limits::default().max_joint_states,
+                },
+            },
+            args.format,
+            out,
+        ),
     }
+}
+
+fn aggregate_exit_codes(statuses: &[u8]) -> u8 {
+    [3, 1, 4, 2, 0]
+        .into_iter()
+        .find(|code| statuses.contains(code))
+        .unwrap_or(0)
 }
 fn init(path: PathBuf, force: bool, format: Format, out: &mut impl Write) -> u8 {
     let result = if force {
@@ -264,7 +335,7 @@ fn analyze(
         }
     };
     let mut results = Vec::new();
-    let mut status = 0u8;
+    let mut statuses = Vec::new();
     for (id, slo) in &project.contracts.endpoints {
         let evidence = endpoint_dependency_ids(id, &project.graph)
             .iter()
@@ -378,14 +449,14 @@ fn analyze(
                     match classify_bounds(b.lower, b.upper, slo.max_miss_probability) {
                         Ok(value) => (value, Vec::new()),
                         Err(message) => {
-                            status = status.max(3);
+                            statuses.push(3);
                             ("INVALID", vec![message.to_string()])
                         }
                     };
                 if verdict == "FAIL" {
-                    status = status.max(1)
+                    statuses.push(1)
                 } else if verdict == "INCONCLUSIVE" {
-                    status = status.max(2)
+                    statuses.push(2)
                 }
                 EndpointResult {
                     endpoint: id.as_str(),
@@ -413,7 +484,7 @@ fn analyze(
                     | AnalysisError::MissingReference(_) => "INVALID",
                     _ => "INCONCLUSIVE",
                 };
-                status = status.max(match verdict {
+                statuses.push(match verdict {
                     "UNSUPPORTED" => 4,
                     "INVALID" => 3,
                     _ => 2,
@@ -442,6 +513,7 @@ fn analyze(
         };
         results.push(row);
     }
+    let status = aggregate_exit_codes(&statuses);
     let value = AnalysisOutput {
         schema_version: 1,
         valid: status < 3,
