@@ -17,6 +17,10 @@ Benchmark claims require reproducible held-out data, denominators and uncertaint
 
 Keep changes within the milestone being implemented. Read the relevant design documents before changing an operation or contract field. Update examples, tests, CLI behavior, and documentation in the same change when the public schema changes. Keep unsupported behavior explicit and fail closed.
 
+## Rust toolchain
+
+The workspace declares Rust 1.85 as its minimum supported version in the root manifest. CI currently uses the latest stable Rust toolchain. `Cargo.lock` and `--locked` keep dependency resolution fixed; they do not pin the compiler. When reproducing a CI run exactly, use the Rust version reported by that run.
+
 ## Review checklist
 
 A review should check error paths, resource caps, deterministic output, path handling, probability validation, and whether evidence load matches the estimated offered load. For semantic changes, include small hand-checkable fixtures and explain the assumptions. Never describe an estimate as a proof or an M1 validation result as SLO compliance.
