@@ -640,6 +640,8 @@ pub fn evaluate_resource_group_parallel_calls(
         tailcheck_ir::ResourceGroupId,
         Vec<&tailcheck_contracts::DependencyContract>,
     >::new();
+    let mut calls_for_fallback = Vec::with_capacity(children.len());
+    let mut has_multi_group_dependency = false;
     for child in children {
         let node = graph
             .nodes
@@ -666,10 +668,67 @@ pub fn evaluate_resource_group_parallel_calls(
                 contract.id
             )));
         }
+        has_multi_group_dependency |= !contract.additional_resource_groups.is_empty();
+        calls_for_fallback.push(contract);
         grouped_calls
             .entry(contract.resource_group.clone())
             .or_default()
             .push(contract);
+    }
+
+    if has_multi_group_dependency {
+        let mut deadline_events = Vec::with_capacity(calls_for_fallback.len());
+        let mut latency_events = Vec::with_capacity(calls_for_fallback.len());
+        let mut failure_events = Vec::with_capacity(calls_for_fallback.len());
+        for contract in calls_for_fallback {
+            if contract.conditional_outcomes.is_empty() {
+                return Err(AnalysisError::Unsupported(format!(
+                    "dependency {} lacks joint slowdown-state conditional outcomes",
+                    contract.id
+                )));
+            }
+            let mut deadline = ProbabilityBounds {
+                lower: 1.0,
+                upper: 0.0,
+            };
+            let mut latency = deadline;
+            let mut failure = deadline;
+            for rows in contract.conditional_outcomes.values() {
+                if rows.len() > limits.max_support || rows.len() > limits.max_intermediate {
+                    return Err(AnalysisError::SupportLimit {
+                        needed: rows.len(),
+                        limit: limits.max_support.min(limits.max_intermediate),
+                    });
+                }
+                charge_work(rows.len())?;
+                let pmf = Pmf::new(
+                    rows.iter()
+                        .map(|outcome| Mass {
+                            duration_ms: outcome.0,
+                            probability: outcome.1,
+                            outcome: outcome.2,
+                        })
+                        .collect(),
+                )?;
+                let event = pmf.deadline_miss(endpoint.deadline_ms);
+                deadline.lower = deadline.lower.min(event.lower);
+                deadline.upper = deadline.upper.max(event.upper);
+                let event = pmf.latency_miss(endpoint.deadline_ms);
+                latency.lower = latency.lower.min(event.lower);
+                latency.upper = latency.upper.max(event.upper);
+                let event = pmf.unsuccessful();
+                failure.lower = failure.lower.min(event.lower);
+                failure.upper = failure.upper.max(event.upper);
+            }
+            deadline_events.push(deadline);
+            latency_events.push(latency);
+            failure_events.push(failure);
+        }
+        return Ok(EndpointBounds {
+            deadline_miss: frechet_union_bounds(&deadline_events)?,
+            latency_miss: frechet_union_bounds(&latency_events)?,
+            unsuccessful: frechet_union_bounds(&failure_events)?,
+        });
     }
 
     let mut group_deadline = Vec::with_capacity(grouped_calls.len());
@@ -1734,6 +1793,8 @@ mod tests {
             },
             load_assumptions: None,
             resource_group: tailcheck_ir::ResourceGroupId::new("group").unwrap(),
+            additional_resource_groups: Vec::new(),
+            additional_slowdown_states: BTreeMap::new(),
             slowdown_states: None,
             conditional_independence: false,
             conditional_outcomes: BTreeMap::new(),
@@ -3358,6 +3419,8 @@ mod tests {
             },
             load_assumptions: None,
             resource_group: group.clone(),
+            additional_resource_groups: Vec::new(),
+            additional_slowdown_states: BTreeMap::new(),
             slowdown_states: None,
             conditional_independence: false,
             conditional_outcomes: BTreeMap::new(),
@@ -3478,6 +3541,8 @@ mod tests {
             },
             load_assumptions: None,
             resource_group: group.clone(),
+            additional_resource_groups: Vec::new(),
+            additional_slowdown_states: BTreeMap::new(),
             slowdown_states: None,
             conditional_independence: false,
             conditional_outcomes: BTreeMap::new(),
@@ -3846,6 +3911,8 @@ mod tests {
             },
             load_assumptions: None,
             resource_group: group.clone(),
+            additional_resource_groups: Vec::new(),
+            additional_slowdown_states: BTreeMap::new(),
             slowdown_states: None,
             conditional_independence: false,
             conditional_outcomes: BTreeMap::new(),

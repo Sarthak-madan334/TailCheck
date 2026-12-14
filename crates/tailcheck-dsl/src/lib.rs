@@ -253,6 +253,26 @@ fn lower(raw: RawProject, limits: Limits) -> Result<ValidatedProject, Vec<Diagno
                 continue;
             }
         };
+        let mut additional_resource_groups = Vec::new();
+        for group_name in d.additional_resource_groups.iter().flatten() {
+            match ResourceGroupId::new(group_name.clone()) {
+                Ok(additional) if additional != group => {
+                    additional_resource_groups.push(additional);
+                }
+                Ok(_) => errors.push(diag(
+                    "TCDSL_SCHEMA",
+                    format!("dependencies.{key}.additional_resource_groups"),
+                    "the primary resource_group must not be repeated",
+                )),
+                Err(error) => errors.push(diag(
+                    "TCDSL_ID",
+                    format!("dependencies.{key}.additional_resource_groups"),
+                    error.to_string(),
+                )),
+            }
+        }
+        additional_resource_groups.sort();
+        additional_resource_groups.dedup();
         let Some(provenance) = lower_provenance(
             d.provenance,
             &format!("dependencies.{key}.provenance"),
@@ -300,10 +320,24 @@ fn lower(raw: RawProject, limits: Limits) -> Result<ValidatedProject, Vec<Diagno
             .get(d.resource_group.as_str())
             .cloned()
             .flatten();
-        let conditional_independence = group_conditional_independence
-            .get(d.resource_group.as_str())
-            .copied()
-            .unwrap_or(false);
+        let additional_slowdown_states = additional_resource_groups
+            .iter()
+            .filter_map(|group| {
+                group_slowdown_states
+                    .get(group.as_str())
+                    .cloned()
+                    .flatten()
+                    .map(|states| (group.clone(), states))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let conditional_independence = std::iter::once(&d.resource_group)
+            .chain(d.additional_resource_groups.iter().flatten())
+            .all(|group| {
+                group_conditional_independence
+                    .get(group.as_str())
+                    .copied()
+                    .unwrap_or(false)
+            });
         dependencies.insert(
             id.clone(),
             DependencyContract {
@@ -316,7 +350,9 @@ fn lower(raw: RawProject, limits: Limits) -> Result<ValidatedProject, Vec<Diagno
                 },
                 load_assumptions,
                 resource_group: group,
+                additional_resource_groups,
                 slowdown_states,
+                additional_slowdown_states,
                 conditional_independence,
                 conditional_outcomes: d
                     .conditional_outcomes
@@ -1265,6 +1301,8 @@ struct RawDependency {
     load_rps: f64,
     load_range: RawRange,
     resource_group: String,
+    #[serde(default)]
+    additional_resource_groups: Option<Vec<String>>,
     provenance: RawProvenance,
     #[serde(default)]
     load_assumptions: Option<RawLoadAssumptions>,

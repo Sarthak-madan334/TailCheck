@@ -833,6 +833,38 @@ mod tests {
     }
 
     #[test]
+    fn resource_group_tier_bounds_a_dependency_spanning_groups() {
+        let path =
+            std::env::temp_dir().join(format!("tailcheck-multigroup-{}.toml", std::process::id()));
+        let fixture = include_str!("../../../examples/valid/multi_resource_group_dependency.toml");
+        fs::write(&path, fixture).unwrap();
+        let mut output = Vec::new();
+        let code = execute(
+            Args {
+                format: Format::Json,
+                command: Command::Analyze {
+                    config: path.clone(),
+                    assume_independent: false,
+                    dependence_tier: Some(DependenceTier::ResourceGroup),
+                    max_support: 100_000,
+                    max_intermediate: 100_000,
+                    max_operations: 100_000,
+                    max_work: 1_000_000,
+                },
+            },
+            &mut output,
+        );
+        assert_eq!(code, 2);
+        let value: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        let endpoint = &value["endpoints"][0];
+        assert_eq!(endpoint["evidence_tier"], "resource_group");
+        assert_eq!(endpoint["verdict"], "INCONCLUSIVE");
+        assert!(endpoint["lower"].as_f64().unwrap() <= 0.0);
+        assert!(endpoint["upper"].as_f64().unwrap() >= 1.0);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
     fn unrestricted_headline_sequential_fixture_fails_conditionally() {
         let path = std::env::temp_dir().join(format!(
             "tailcheck-unrestricted-sequential-{}.toml",

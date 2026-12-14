@@ -164,9 +164,15 @@ pub struct DependencyContract {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load_assumptions: Option<LoadAssumptions>,
     pub resource_group: ResourceGroupId,
+    /// Additional common-mode factors that affect this dependency.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_resource_groups: Vec<ResourceGroupId>,
     /// Shared latent slowdown states declared for this resource group.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slowdown_states: Option<Vec<SlowdownState>>,
+    /// Slowdown states for additional factors, keyed by resource-group id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub additional_slowdown_states: BTreeMap<ResourceGroupId, Vec<SlowdownState>>,
     /// Must be explicitly true before within-state calls are composed independently.
     #[serde(default)]
     pub conditional_independence: bool,
@@ -186,13 +192,71 @@ pub struct SlowdownState {
     pub probability_max: f64,
 }
 
-fn slowdown_marginal_compatibility_errors(contract: &DependencyContract) -> Vec<String> {
-    let Some(states) = &contract.slowdown_states else {
-        return Vec::new();
-    };
-    if states.is_empty() || states.len() > 64 {
-        return Vec::new();
+#[derive(Clone)]
+struct SlowdownAssignment {
+    key: String,
+    states: BTreeMap<ResourceGroupId, String>,
+}
+
+fn slowdown_group_states(
+    contract: &DependencyContract,
+) -> BTreeMap<ResourceGroupId, Vec<SlowdownState>> {
+    let mut groups = contract.additional_slowdown_states.clone();
+    if let Some(states) = &contract.slowdown_states {
+        groups.insert(contract.resource_group.clone(), states.clone());
     }
+    groups
+}
+
+fn slowdown_assignments(
+    groups: &BTreeMap<ResourceGroupId, Vec<SlowdownState>>,
+) -> Option<Vec<SlowdownAssignment>> {
+    if groups.is_empty() || groups.len() > 4 {
+        return None;
+    }
+    let mut count = 1usize;
+    for states in groups.values() {
+        if states.is_empty() || states.len() > 64 {
+            return None;
+        }
+        count = count.checked_mul(states.len())?;
+        if count > 4096 {
+            return None;
+        }
+    }
+    let entries = groups.iter().collect::<Vec<_>>();
+    let mut assignments = Vec::with_capacity(count);
+    for mut index in 0..count {
+        let mut selected = BTreeMap::new();
+        for (group, states) in &entries {
+            let state = &states[index % states.len()];
+            index /= states.len();
+            selected.insert((*group).clone(), state.id.clone());
+        }
+        let key = if selected.len() == 1 {
+            selected.values().next()?.clone()
+        } else {
+            selected
+                .iter()
+                .map(|(group, state)| format!("{}={state}", group.as_str()))
+                .collect::<Vec<_>>()
+                .join("|")
+        };
+        assignments.push(SlowdownAssignment {
+            key,
+            states: selected,
+        });
+    }
+    Some(assignments)
+}
+
+fn slowdown_marginal_compatibility_errors(contract: &DependencyContract) -> Vec<String> {
+    let groups = slowdown_group_states(contract);
+    let Some(assignments) = slowdown_assignments(&groups) else {
+        return vec![
+            "slowdown state Cartesian product exceeds its four-group/4096-state limit".into(),
+        ];
+    };
     if contract.outcomes.is_empty()
         || contract.outcomes.len() > 10_000
         || !has_normalized_probability_mass(
@@ -201,7 +265,7 @@ fn slowdown_marginal_compatibility_errors(contract: &DependencyContract) -> Vec<
                 .iter()
                 .map(|OutcomePoint(_, probability, _)| *probability),
         )
-        || states.iter().any(|state| {
+        || groups.values().flatten().any(|state| {
             state.id.trim().is_empty()
                 || !state.probability_min.is_finite()
                 || !state.probability_max.is_finite()
@@ -209,29 +273,32 @@ fn slowdown_marginal_compatibility_errors(contract: &DependencyContract) -> Vec<
                 || state.probability_min > state.probability_max
                 || state.probability_max > 1.0
         })
-        || contract.conditional_outcomes.len() != states.len()
+        || contract.conditional_outcomes.len() != assignments.len()
+        || contract.conditional_outcomes.values().any(|outcomes| {
+            outcomes.is_empty()
+                || outcomes.len() > 10_000
+                || !has_normalized_probability_mass(
+                    outcomes
+                        .iter()
+                        .map(|OutcomePoint(_, probability, _)| *probability),
+                )
+        })
     {
         return Vec::new();
     }
-    if states.iter().any(|state| {
-        !state.probability_min.is_finite()
-            || !state.probability_max.is_finite()
-            || state.probability_min < 0.0
-            || state.probability_min > state.probability_max
-            || state.probability_max > 1.0
-    }) {
-        return Vec::new();
-    }
-    if contract.conditional_outcomes.values().any(|outcomes| {
-        outcomes.is_empty()
-            || outcomes.len() > 10_000
-            || !has_normalized_probability_mass(
-                outcomes
-                    .iter()
-                    .map(|OutcomePoint(_, probability, _)| *probability),
-            )
-    }) {
-        return Vec::new();
+    let expected_keys = assignments
+        .iter()
+        .map(|assignment| assignment.key.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    let actual_keys = contract
+        .conditional_outcomes
+        .keys()
+        .map(String::as_str)
+        .collect::<std::collections::BTreeSet<_>>();
+    if expected_keys != actual_keys {
+        return vec![
+            "conditional distributions do not cover the joint slowdown-state assignments".into(),
+        ];
     }
     let declared = aggregate_outcomes(&contract.outcomes);
     let mut keys = declared
@@ -243,48 +310,58 @@ fn slowdown_marginal_compatibility_errors(contract: &DependencyContract) -> Vec<
         .iter()
         .map(|(id, outcomes)| (id.as_str(), aggregate_outcomes(outcomes)))
         .collect::<BTreeMap<_, _>>();
-    for state in states {
-        if let Some(outcomes) = conditional.get(state.id.as_str()) {
-            keys.extend(outcomes.keys().copied());
-        }
+    for outcomes in conditional.values() {
+        keys.extend(outcomes.keys().copied());
     }
     if keys.len() > 2_048 {
         return vec!["slowdown mixture support exceeds 2048 distinct outcomes".into()];
     }
     let mut problem = Problem::new(OptimizationDirection::Minimize);
     problem.set_time_limit(Duration::from_millis(100));
-    let state_vars = states
+    let joint_vars = assignments
         .iter()
-        .map(|state| problem.add_var(0.0, (state.probability_min, state.probability_max)))
+        .map(|_| problem.add_var(0.0, (0.0, 1.0)))
         .collect::<Vec<_>>();
     problem.add_constraint(
-        state_vars.iter().map(|variable| (*variable, 1.0)),
+        joint_vars.iter().map(|variable| (*variable, 1.0)),
         ComparisonOp::Eq,
         1.0,
     );
+    for (group, states) in &groups {
+        for state in states {
+            let terms = assignments
+                .iter()
+                .zip(&joint_vars)
+                .filter(|(assignment, _)| assignment.states.get(group) == Some(&state.id))
+                .map(|(_, variable)| (*variable, 1.0))
+                .collect::<Vec<_>>();
+            problem.add_constraint(
+                terms.iter().copied(),
+                ComparisonOp::Ge,
+                state.probability_min,
+            );
+            problem.add_constraint(terms, ComparisonOp::Le, state.probability_max);
+        }
+    }
     for key in &keys {
-        let declared_probability = declared.get(key).copied().unwrap_or(ProbabilityRange {
+        let expected = declared.get(key).copied().unwrap_or(ProbabilityRange {
             lower: 0.0,
             upper: 0.0,
         });
-        let coefficients = states
+        let terms = assignments
             .iter()
-            .zip(&state_vars)
-            .map(|(state, variable)| {
+            .zip(&joint_vars)
+            .map(|(assignment, variable)| {
                 let probability = conditional
-                    .get(state.id.as_str())
+                    .get(assignment.key.as_str())
                     .and_then(|outcomes| outcomes.get(key))
                     .map(|range| (range.lower + range.upper) * 0.5)
                     .unwrap_or(0.0);
                 (*variable, probability)
             })
             .collect::<Vec<_>>();
-        problem.add_constraint(
-            coefficients.iter().copied(),
-            ComparisonOp::Ge,
-            declared_probability.lower,
-        );
-        problem.add_constraint(coefficients, ComparisonOp::Le, declared_probability.upper);
+        problem.add_constraint(terms.iter().copied(), ComparisonOp::Ge, expected.lower);
+        problem.add_constraint(terms, ComparisonOp::Le, expected.upper);
     }
     let solution = problem
         .solve()
@@ -292,35 +369,48 @@ fn slowdown_marginal_compatibility_errors(contract: &DependencyContract) -> Vec<
         .and_then(|outcome| outcome.into_solution().ok());
     let Some(solution) = solution.filter(|solution| solution.status() == SolutionStatus::Optimal)
     else {
-        return vec![
-            "no shared slowdown-state probabilities preserve the declared marginal".into(),
-        ];
+        return vec!["no joint slowdown-state probabilities preserve the declared marginal".into()];
     };
-    let weights = state_vars
+    let weights = joint_vars
         .iter()
         .map(|variable| solution.var_value_raw(*variable))
         .collect::<Vec<_>>();
     let sum = weights.iter().sum::<f64>();
-    let tolerance = next_up((states.len() as f64 + 2.0) * 64.0 * f64::EPSILON);
+    let tolerance = next_up((assignments.len() as f64 + 2.0) * 16.0 * f64::EPSILON);
     if !sum.is_finite()
         || (sum - 1.0).abs() > tolerance
-        || weights.iter().zip(states).any(|(weight, state)| {
-            !weight.is_finite()
-                || *weight < state.probability_min - tolerance
-                || *weight > state.probability_max + tolerance
-        })
+        || weights
+            .iter()
+            .any(|weight| !weight.is_finite() || *weight < -tolerance || *weight > 1.0 + tolerance)
     {
-        return vec!["slowdown-state feasibility solution failed independent verification".into()];
+        return vec!["joint slowdown feasibility solution failed independent verification".into()];
+    }
+    for (group, states) in &groups {
+        for state in states {
+            let probability = assignments
+                .iter()
+                .zip(&weights)
+                .filter(|(assignment, _)| assignment.states.get(group) == Some(&state.id))
+                .map(|(_, weight)| *weight)
+                .sum::<f64>();
+            if probability < state.probability_min - tolerance
+                || probability > state.probability_max + tolerance
+            {
+                return vec![
+                    "joint slowdown state marginal failed independent verification".into(),
+                ];
+            }
+        }
     }
     for key in keys {
-        let mixture = states
+        let mixture = assignments
             .iter()
             .zip(&weights)
-            .map(|(state, weight)| {
+            .map(|(assignment, weight)| {
                 conditional
-                    .get(state.id.as_str())
+                    .get(assignment.key.as_str())
                     .and_then(|outcomes| outcomes.get(&key))
-                    .map(|range| range.lower + (range.upper - range.lower) * 0.5)
+                    .map(|range| (range.lower + range.upper) * 0.5)
                     .unwrap_or(0.0)
                     * weight
             })
@@ -617,7 +707,29 @@ pub fn validate_contracts(contracts: &ContractSet) -> Vec<Diagnostic> {
                 format!("unknown resource group {}", d.resource_group),
             ));
         }
-        if let Some(states) = &d.slowdown_states {
+        let mut dependency_groups = vec![d.resource_group.clone()];
+        dependency_groups.extend(d.additional_resource_groups.iter().cloned());
+        let unique_groups = dependency_groups
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>();
+        if unique_groups.len() != dependency_groups.len() {
+            out.push(diag(
+                "TCC050",
+                format!("{p}.additional_resource_groups"),
+                "a resource group may appear only once per dependency".into(),
+            ));
+        }
+        for group in &d.additional_resource_groups {
+            if !contracts.resource_groups.contains_key(group) {
+                out.push(diag(
+                    "TCC007",
+                    format!("{p}.additional_resource_groups"),
+                    format!("unknown resource group {group}"),
+                ));
+            }
+        }
+        let group_states = slowdown_group_states(d);
+        if !group_states.is_empty() {
             if !d.conditional_independence {
                 out.push(diag(
                     "TCC049",
@@ -625,64 +737,85 @@ pub fn validate_contracts(contracts: &ContractSet) -> Vec<Diagnostic> {
                     "resource-group evaluation requires an explicit conditional_independence = true assertion".into(),
                 ));
             }
-            let state_ids = states
-                .iter()
-                .map(|state| state.id.as_str())
-                .collect::<std::collections::BTreeSet<_>>();
-            let model_valid = !states.is_empty()
-                && states.len() <= 64
-                && state_ids.len() == states.len()
-                && states.iter().all(|state| {
-                    !state.id.trim().is_empty()
-                        && state.id.len() <= 64
-                        && state
-                            .id
-                            .bytes()
-                            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-                        && state.probability_min.is_finite()
-                        && state.probability_max.is_finite()
-                        && 0.0 <= state.probability_min
-                        && state.probability_min <= state.probability_max
-                        && state.probability_max <= 1.0
-                })
-                && states
-                    .iter()
-                    .map(|state| state.probability_min)
-                    .sum::<f64>()
-                    <= 1.0
-                && states
-                    .iter()
-                    .map(|state| state.probability_max)
-                    .sum::<f64>()
-                    >= 1.0;
-            if !model_valid {
+            if group_states.len() != dependency_groups.len() {
                 out.push(diag(
-                    "TCC041",
+                    "TCC050",
                     format!("{p}.slowdown_states"),
-                    "slowdown states require unique ids and valid probability ranges that can sum to one; at most 64 states are allowed".into(),
+                    "every resource group used by a slowdown-modeled dependency must provide states".into(),
                 ));
             }
-            if let Some(existing) = slowdown_models.get(&d.resource_group) {
-                if existing != states {
+            for (group, states) in &group_states {
+                let state_ids = states
+                    .iter()
+                    .map(|state| state.id.as_str())
+                    .collect::<std::collections::BTreeSet<_>>();
+                let model_valid = !states.is_empty()
+                    && states.len() <= 64
+                    && state_ids.len() == states.len()
+                    && states.iter().all(|state| {
+                        !state.id.trim().is_empty()
+                            && state.id.len() <= 64
+                            && state.id.bytes().all(|byte| {
+                                byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
+                            })
+                            && state.probability_min.is_finite()
+                            && state.probability_max.is_finite()
+                            && 0.0 <= state.probability_min
+                            && state.probability_min <= state.probability_max
+                            && state.probability_max <= 1.0
+                    })
+                    && states
+                        .iter()
+                        .map(|state| state.probability_min)
+                        .sum::<f64>()
+                        <= 1.0
+                    && states
+                        .iter()
+                        .map(|state| state.probability_max)
+                        .sum::<f64>()
+                        >= 1.0;
+                if !model_valid {
                     out.push(diag(
-                        "TCC042",
-                        format!("{p}.slowdown_states"),
-                        "all dependencies in a resource group must declare the same slowdown states".into(),
+                        "TCC041",
+                        format!("{p}.slowdown_states.{group}"),
+                        "slowdown states require unique ids and valid probability ranges that can sum to one; at most 64 states are allowed".into(),
                     ));
                 }
-            } else {
-                slowdown_models.insert(d.resource_group.clone(), states.clone());
+                if let Some(existing) = slowdown_models.get(group) {
+                    if existing != states {
+                        out.push(diag(
+                            "TCC042",
+                            format!("{p}.slowdown_states.{group}"),
+                            "dependencies using a resource group must declare identical slowdown states".into(),
+                        ));
+                    }
+                } else {
+                    slowdown_models.insert(group.clone(), states.clone());
+                }
             }
-            let expected_ids = states
-                .iter()
-                .map(|state| state.id.as_str())
-                .collect::<std::collections::BTreeSet<_>>();
+            let expected_assignments = slowdown_assignments(&group_states);
+            let expected_ids = expected_assignments
+                .as_ref()
+                .map(|assignments| {
+                    assignments
+                        .iter()
+                        .map(|assignment| assignment.key.as_str())
+                        .collect::<std::collections::BTreeSet<_>>()
+                })
+                .unwrap_or_default();
             let actual_ids = d
                 .conditional_outcomes
                 .keys()
                 .map(String::as_str)
                 .collect::<std::collections::BTreeSet<_>>();
-            if expected_ids != actual_ids {
+            if expected_assignments.is_none() {
+                out.push(diag(
+                    "TCC050",
+                    format!("{p}.slowdown_states"),
+                    "joint slowdown-state expansion exceeds four groups or 4096 combinations"
+                        .into(),
+                ));
+            } else if expected_ids != actual_ids {
                 out.push(diag(
                     "TCC043",
                     format!("{p}.conditional_outcomes"),
@@ -879,12 +1012,11 @@ pub fn validate_contracts(contracts: &ContractSet) -> Vec<Diagnostic> {
         }
     }
     for (group, states) in slowdown_models {
-        for dependency in contracts
-            .dependencies
-            .values()
-            .filter(|dependency| dependency.resource_group == group)
-        {
-            if dependency.slowdown_states.as_ref() != Some(&states) {
+        for dependency in contracts.dependencies.values().filter(|dependency| {
+            dependency.resource_group == group
+                || dependency.additional_resource_groups.contains(&group)
+        }) {
+            if slowdown_group_states(dependency).get(&group) != Some(&states) {
                 out.push(diag(
                     "TCC046",
                     format!("dependencies.{}.slowdown_states", dependency.id),
@@ -1047,6 +1179,8 @@ mod tests {
                     },
                     load_assumptions: None,
                     resource_group: g,
+                    additional_resource_groups: Vec::new(),
+                    additional_slowdown_states: BTreeMap::new(),
                     slowdown_states: None,
                     conditional_independence: false,
                     conditional_outcomes: BTreeMap::new(),

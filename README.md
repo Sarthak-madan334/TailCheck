@@ -4,7 +4,7 @@
 
 TailCheck is a local Rust tool for validating load-scoped performance contracts and analyzing supported operation graphs. It provides conditional SLO verdicts for explicitly independent execution, a shared resource-group slowdown model for direct-call fan-out, and unrestricted bounds for direct-call sequences and fan-out.
 
-**Status:** M1 validation and M2 finite outcome composition are implemented. M3 supports capped finite joint-LP bounds for small direct-call graphs, conservative Fréchet fallbacks for larger graphs, and a resource-group slowdown tier for direct-call `parallel_all` graphs. Nested unrestricted analysis remains unsupported. Results are conditional on the supplied contract evidence and declared analysis tier.
+**Status:** M1-M3 are implemented for the documented support. M3 provides capped finite joint-LP bounds for direct-call graphs, conservative Fréchet fallbacks for larger graphs, and shared slowdown-state analysis for root `parallel_all` graphs, including dependencies affected by multiple resource groups. Unsupported nested dependence shapes return explicit diagnostics. Results are conditional on supplied contract evidence and the selected analysis tier.
 
 ## Why
 
@@ -35,10 +35,10 @@ flowchart LR
   Verify --> Report
 ~~~
 
-Rust/Cargo, serde/TOML, and discrete PMFs underpin the current implementation. No LP solver is integrated. M1-M4 are release target; independent validation starts M1-M3. See [roadmap](doc/ROADMAP.md) and [doc/INDEX.md](doc/INDEX.md).
+Rust/Cargo, serde/TOML, discrete PMFs, and the pure-Rust `microlp` solver underpin the current implementation. M1-M4 are the initial release target; independent validation starts in M1-M3 and continues through M4. See [roadmap](doc/ROADMAP.md) and [doc/INDEX.md](doc/INDEX.md).
 
 Results depend on supported behavior, valid distributions, matched load and dependence assumptions. Replay does not prove a percentile breach; M/G/1 mean wait is not p99. See [limitations](doc/LIMITATIONS.md). Related-work leads require primary-source verification; no first-of-kind claim is made. See [prior art](doc/PRIOR_ART.md) and [contributing](doc/CONTRIBUTING.md).
 
 ## Current implementation status
 
-The analyzer preserves outcomes and applies configurable resource limits. Independent analysis uses outward-rounded probability bounds. Unrestricted analysis currently supports a call or a root sequence/`parallel_all` whose children are direct calls, using conservative event-level Fréchet/union bounds. It does not yet implement resource-group latent states, tighter joint sequential-sum bounds, or a joint LP. Queueing, Git revision analysis, Python parsing, telemetry, replay, and repair remain later work. Check CI before relying on build/test status.
+The analyzer preserves outcomes and applies configurable resource limits. Independent analysis uses outward-rounded probability bounds. Unrestricted analysis supports a call or a root sequence/`parallel_all` of direct calls, using checked finite joint LPs when within limits and conservative Fréchet/union bounds otherwise. Resource-group analysis supports direct-call root `parallel_all` graphs, conditional distributions over up to four resource-group factors per dependency, and conservative event bounds when dependencies span multiple groups. Other dependent nested graphs are explicitly unsupported. Queueing, Git revision analysis, Python parsing, telemetry, replay, and repair remain later work.
