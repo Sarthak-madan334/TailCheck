@@ -8,9 +8,19 @@ traffic_class = "checkout"
 
 [resource_groups.catalog]
 name = "catalog database"
+conditional_independence = true
+states = [
+  { id = "normal", probability_min = 0.97, probability_max = 0.99 },
+  { id = "slowdown", probability_min = 0.01, probability_max = 0.03 },
+]
 
 [resource_groups.risk]
 name = "risk service"
+conditional_independence = true
+states = [
+  { id = "normal", probability_min = 0.98, probability_max = 0.98 },
+  { id = "slowdown", probability_min = 0.02, probability_max = 0.02 },
+]
 
 [dependencies.product]
 workload = "checkout"
@@ -19,7 +29,8 @@ load_range = { min_rps = 0.0, max_rps = 100000.0 }
 resource_group = "catalog"
 provenance = { kind = "synthetic", source = "illustrative fixture" }
 measurement = { window = "synthetic fixture", sample_count = 0, observed_load = { min_rps = 0.0, max_rps = 100000.0 } }
-outcomes = [[40, 0.995, "success"], [250, 0.005, "success"]]
+outcomes = [[40, 0.98, "success"], [250, 0.02, "success"]]
+conditional_outcomes = { normal = [[40, 1.0, "success"]], slowdown = [[250, 1.0, "success"]] }
 
 [dependencies.risk_check]
 workload = "checkout"
@@ -29,6 +40,7 @@ resource_group = "risk"
 provenance = { kind = "synthetic", source = "illustrative fixture" }
 measurement = { window = "synthetic fixture", sample_count = 0, observed_load = { min_rps = 0.0, max_rps = 100000.0 } }
 outcomes = [[30, 0.98, "success"], [250, 0.02, "success"]]
+conditional_outcomes = { normal = [[30, 1.0, "success"]], slowdown = [[250, 1.0, "success"]] }
 
 [endpoints.checkout]
 workload = "checkout"

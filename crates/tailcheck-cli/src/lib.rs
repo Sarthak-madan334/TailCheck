@@ -7,7 +7,10 @@ use std::{
     io::{self, Read, Write},
     path::PathBuf,
 };
-use tailcheck_analysis::{Dependence, Limits, evaluate_endpoint};
+use tailcheck_analysis::{
+    Dependence, EndpointBounds, Limits, evaluate_endpoint, evaluate_resource_group_parallel_calls,
+    evaluate_unrestricted_direct_calls,
+};
 use tailcheck_contracts::{DependencyContract, Provenance};
 use tailcheck_dsl::{ValidatedProject, parse_str};
 use tailcheck_ir::{Diagnostic, ExecutionGraph, Operation};
@@ -29,6 +32,12 @@ pub enum Format {
     Text,
     Json,
 }
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum DependenceTier {
+    Independent,
+    ResourceGroup,
+    Unrestricted,
+}
 #[derive(Debug, Subcommand)]
 pub enum Command {
     Init {
@@ -44,8 +53,10 @@ pub enum Command {
     Analyze {
         #[arg(long, default_value = "tailcheck.toml")]
         config: PathBuf,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "dependence_tier")]
         assume_independent: bool,
+        #[arg(long, value_enum)]
+        dependence_tier: Option<DependenceTier>,
         #[arg(long, default_value_t = 100_000)]
         max_support: usize,
         #[arg(long, default_value_t = 100_000)]
@@ -71,6 +82,7 @@ pub fn execute(args: Args, out: &mut impl Write) -> u8 {
         Command::Analyze {
             config,
             assume_independent,
+            dependence_tier,
             max_support,
             max_intermediate,
             max_operations,
@@ -78,11 +90,13 @@ pub fn execute(args: Args, out: &mut impl Write) -> u8 {
         } => analyze(
             config,
             assume_independent,
+            dependence_tier,
             Limits {
                 max_support,
                 max_intermediate,
                 max_operations,
                 max_work,
+                max_joint_states: Limits::default().max_joint_states,
             },
             args.format,
             out,
@@ -127,6 +141,7 @@ fn init(path: PathBuf, force: bool, format: Format, out: &mut impl Write) -> u8 
 struct EndpointResult<'a> {
     endpoint: &'a str,
     verdict: &'static str,
+    evidence_tier: &'static str,
     lower: f64,
     upper: f64,
     budget: f64,
@@ -224,6 +239,7 @@ struct AnalysisOutput<'a> {
 fn analyze(
     path: PathBuf,
     independent: bool,
+    dependence_tier: Option<DependenceTier>,
     limits: Limits,
     format: Format,
     out: &mut impl Write,
@@ -263,16 +279,30 @@ fn analyze(
             .workloads
             .get(&slo.workload)
             .is_some_and(|workload| workload.profile.is_some());
+        let selected_tier = dependence_tier.or(if independent {
+            Some(DependenceTier::Independent)
+        } else {
+            None
+        });
         let mut assumptions = vec![
             "outward-rounded f64 arithmetic encloses the supplied probability masses".to_string(),
             "the supplied dependency distributions apply throughout their declared load ranges"
                 .to_string(),
         ];
-        assumptions.push(if independent {
-            "independent dependency outcomes, repeated executions, and stochastic choices are assumed".to_string()
-        } else {
-            "independence was not asserted, so composition cannot be certified".to_string()
-        });
+        match selected_tier {
+            Some(DependenceTier::Independent) => assumptions.push(
+                "independent dependency outcomes, repeated executions, and stochastic choices are assumed".to_string(),
+            ),
+            Some(DependenceTier::ResourceGroup) => assumptions.push(
+                "shared slowdown states and within-group conditional independence are modeled; dependence across resource groups remains unrestricted".to_string(),
+            ),
+            Some(DependenceTier::Unrestricted) => assumptions.push(
+                "call dependence is unrestricted; direct sequence/parallel calls use event-level Frechet bounds".to_string(),
+            ),
+            None => assumptions.push(
+                "no dependence tier was selected, so composition cannot be certified".to_string(),
+            ),
+        }
         if missing_statistical_bounds {
             assumptions.push(
                 "empirical/measured samples lack confidence bounds; verdict widened to [0, 1]"
@@ -282,17 +312,57 @@ fn analyze(
         if workload_profile_unmodeled {
             assumptions.push("workload request mix is not represented in the operation graph; verdict widened to [0, 1]".into());
         }
-        let dependence = independent.then_some(Dependence::Independent);
-        let result = evaluate_endpoint(
-            id,
-            slo,
-            &project.graph,
-            &project.contracts,
-            dependence,
-            limits,
-        );
+        let result = match selected_tier {
+            Some(DependenceTier::Independent) => evaluate_endpoint(
+                id,
+                slo,
+                &project.graph,
+                &project.contracts,
+                Some(Dependence::Independent),
+                limits,
+            )
+            .map(|(pmf, miss)| {
+                (
+                    miss,
+                    pmf.latency_miss(slo.deadline_ms),
+                    pmf.unsuccessful(),
+                    "independent",
+                )
+            }),
+            Some(DependenceTier::Unrestricted) => evaluate_unrestricted_direct_calls(
+                id,
+                slo,
+                &project.graph,
+                &project.contracts,
+                limits,
+            )
+            .map(|bounds: EndpointBounds| {
+                (
+                    bounds.deadline_miss,
+                    bounds.latency_miss,
+                    bounds.unsuccessful,
+                    "unrestricted",
+                )
+            }),
+            Some(DependenceTier::ResourceGroup) => evaluate_resource_group_parallel_calls(
+                id,
+                slo,
+                &project.graph,
+                &project.contracts,
+                limits,
+            )
+            .map(|bounds: EndpointBounds| {
+                (
+                    bounds.deadline_miss,
+                    bounds.latency_miss,
+                    bounds.unsuccessful,
+                    "resource_group",
+                )
+            }),
+            None => Err(tailcheck_analysis::AnalysisError::MissingIndependenceAssertion),
+        };
         let row = match result {
-            Ok((pmf, b)) => {
+            Ok((b, latency, unsuccessful, evidence_tier)) => {
                 let uncertainty_requires_fallback =
                     missing_statistical_bounds || workload_profile_unmodeled;
                 let (b, latency, unsuccessful) = if uncertainty_requires_fallback {
@@ -302,7 +372,7 @@ fn analyze(
                     };
                     (full, full, full)
                 } else {
-                    (b, pmf.latency_miss(slo.deadline_ms), pmf.unsuccessful())
+                    (b, latency, unsuccessful)
                 };
                 let (verdict, verdict_diagnostics) =
                     match classify_bounds(b.lower, b.upper, slo.max_miss_probability) {
@@ -320,6 +390,7 @@ fn analyze(
                 EndpointResult {
                     endpoint: id.as_str(),
                     verdict,
+                    evidence_tier,
                     lower: b.lower,
                     upper: b.upper,
                     budget: slo.max_miss_probability,
@@ -350,6 +421,12 @@ fn analyze(
                 EndpointResult {
                     endpoint: id.as_str(),
                     verdict,
+                    evidence_tier: match selected_tier {
+                        Some(DependenceTier::Independent) => "independent",
+                        Some(DependenceTier::ResourceGroup) => "resource_group",
+                        Some(DependenceTier::Unrestricted) => "unrestricted",
+                        None => "unspecified",
+                    },
                     lower: 0.0,
                     upper: 1.0,
                     budget: slo.max_miss_probability,
@@ -380,17 +457,8 @@ fn analyze(
             for e in &value.endpoints {
                 let _ = writeln!(
                     out,
-                    "{} {} [{:.8}, {:.8}] budget {:.8}{}",
-                    e.endpoint,
-                    e.verdict,
-                    e.lower,
-                    e.upper,
-                    e.budget,
-                    if e.assumptions.is_empty() {
-                        " (independence not asserted)"
-                    } else {
-                        " (independence assumed)"
-                    }
+                    "{} {} [{:.8}, {:.8}] budget {:.8} ({})",
+                    e.endpoint, e.verdict, e.lower, e.upper, e.budget, e.evidence_tier
                 );
                 for d in &e.diagnostics {
                     let _ = writeln!(out, "  {d}");
@@ -604,6 +672,7 @@ mod tests {
                 command: Command::Analyze {
                     config: path.clone(),
                     assume_independent: false,
+                    dependence_tier: None,
                     max_support: 100_000,
                     max_intermediate: 100_000,
                     max_operations: 100_000,
@@ -634,6 +703,7 @@ mod tests {
                 command: Command::Analyze {
                     config: path.clone(),
                     assume_independent: true,
+                    dependence_tier: None,
                     max_support: 100_000,
                     max_intermediate: 100_000,
                     max_operations: 100_000,
@@ -669,6 +739,7 @@ mod tests {
                 command: Command::Analyze {
                     config: path.clone(),
                     assume_independent: true,
+                    dependence_tier: None,
                     max_support: 100_000,
                     max_intermediate: 100_000,
                     max_operations: 100_000,
@@ -683,6 +754,181 @@ mod tests {
         assert_eq!(value["endpoints"][0]["verdict"], "PASS");
         assert!(value["endpoints"][0]["lower"].as_f64().unwrap() <= 0.005);
         assert!(value["endpoints"][0]["upper"].as_f64().unwrap() >= 0.005);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn unrestricted_fanout_reports_conditional_bounds_and_tier() {
+        let path = std::env::temp_dir().join(format!(
+            "tailcheck-unrestricted-{}.toml",
+            std::process::id()
+        ));
+        let fixture = include_str!("../../../examples/valid/parallel_fan_out.toml");
+        fs::write(&path, fixture).unwrap();
+        let mut output = Vec::new();
+        let code = execute(
+            Args {
+                format: Format::Json,
+                command: Command::Analyze {
+                    config: path.clone(),
+                    assume_independent: false,
+                    dependence_tier: Some(DependenceTier::Unrestricted),
+                    max_support: 100_000,
+                    max_intermediate: 100_000,
+                    max_operations: 100_000,
+                    max_work: 1_000_000,
+                },
+            },
+            &mut output,
+        );
+        assert_eq!(code, 1);
+        let value: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        let endpoint = &value["endpoints"][0];
+        assert_eq!(endpoint["evidence_tier"], "unrestricted");
+        assert_eq!(endpoint["verdict"], "FAIL");
+        assert!(endpoint["lower"].as_f64().unwrap() <= 0.02);
+        assert!(endpoint["upper"].as_f64().unwrap() >= 0.025);
+        assert!(
+            endpoint["assumptions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item.as_str().unwrap().contains("Frechet bounds"))
+        );
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn resource_group_tier_reports_shared_slowdown_ranges() {
+        let path = std::env::temp_dir().join(format!(
+            "tailcheck-resource-group-{}.toml",
+            std::process::id()
+        ));
+        let fixture = include_str!("../../../examples/valid/shared_resource_groups.toml");
+        fs::write(&path, fixture).unwrap();
+        let mut output = Vec::new();
+        let code = execute(
+            Args {
+                format: Format::Json,
+                command: Command::Analyze {
+                    config: path.clone(),
+                    assume_independent: false,
+                    dependence_tier: Some(DependenceTier::ResourceGroup),
+                    max_support: 100_000,
+                    max_intermediate: 100_000,
+                    max_operations: 100_000,
+                    max_work: 1_000_000,
+                },
+            },
+            &mut output,
+        );
+        assert_eq!(code, 1);
+        let value: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        let endpoint = &value["endpoints"][0];
+        assert_eq!(endpoint["evidence_tier"], "resource_group");
+        assert_eq!(endpoint["verdict"], "FAIL");
+        assert!(endpoint["lower"].as_f64().unwrap() <= 0.02);
+        assert!(endpoint["upper"].as_f64().unwrap() >= 0.05);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn resource_group_tier_bounds_a_dependency_spanning_groups() {
+        let path =
+            std::env::temp_dir().join(format!("tailcheck-multigroup-{}.toml", std::process::id()));
+        let fixture = include_str!("../../../examples/valid/multi_resource_group_dependency.toml");
+        fs::write(&path, fixture).unwrap();
+        let mut output = Vec::new();
+        let code = execute(
+            Args {
+                format: Format::Json,
+                command: Command::Analyze {
+                    config: path.clone(),
+                    assume_independent: false,
+                    dependence_tier: Some(DependenceTier::ResourceGroup),
+                    max_support: 100_000,
+                    max_intermediate: 100_000,
+                    max_operations: 100_000,
+                    max_work: 1_000_000,
+                },
+            },
+            &mut output,
+        );
+        assert_eq!(code, 2);
+        let value: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        let endpoint = &value["endpoints"][0];
+        assert_eq!(endpoint["evidence_tier"], "resource_group");
+        assert_eq!(endpoint["verdict"], "INCONCLUSIVE");
+        assert!(endpoint["lower"].as_f64().unwrap() <= 0.0);
+        assert!(endpoint["upper"].as_f64().unwrap() >= 1.0);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn unrestricted_headline_sequential_fixture_fails_conditionally() {
+        let path = std::env::temp_dir().join(format!(
+            "tailcheck-unrestricted-sequential-{}.toml",
+            std::process::id()
+        ));
+        let fixture = include_str!("../../../examples/valid/checkout_regression.toml");
+        fs::write(&path, fixture).unwrap();
+        let mut output = Vec::new();
+        let code = execute(
+            Args {
+                format: Format::Json,
+                command: Command::Analyze {
+                    config: path.clone(),
+                    assume_independent: false,
+                    dependence_tier: Some(DependenceTier::Unrestricted),
+                    max_support: 100_000,
+                    max_intermediate: 100_000,
+                    max_operations: 100_000,
+                    max_work: 1_000_000,
+                },
+            },
+            &mut output,
+        );
+        assert_eq!(code, 1);
+        let value: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        let endpoint = &value["endpoints"][0];
+        assert_eq!(endpoint["evidence_tier"], "unrestricted");
+        assert_eq!(endpoint["verdict"], "FAIL");
+        assert!(endpoint["lower"].as_f64().unwrap() > 0.01);
+        assert!(endpoint["upper"].as_f64().unwrap() >= 0.025);
+        assert!((endpoint["upper"].as_f64().unwrap() - 0.025).abs() < 1e-12);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn unrestricted_headline_base_fixture_passes_conditionally() {
+        let path = std::env::temp_dir().join(format!(
+            "tailcheck-unrestricted-base-{}.toml",
+            std::process::id()
+        ));
+        let fixture = include_str!("../../../examples/valid/single_dependency.toml");
+        fs::write(&path, fixture).unwrap();
+        let mut output = Vec::new();
+        let code = execute(
+            Args {
+                format: Format::Json,
+                command: Command::Analyze {
+                    config: path.clone(),
+                    assume_independent: false,
+                    dependence_tier: Some(DependenceTier::Unrestricted),
+                    max_support: 100_000,
+                    max_intermediate: 100_000,
+                    max_operations: 100_000,
+                    max_work: 1_000_000,
+                },
+            },
+            &mut output,
+        );
+        assert_eq!(code, 0);
+        let value: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        let endpoint = &value["endpoints"][0];
+        assert_eq!(endpoint["evidence_tier"], "unrestricted");
+        assert_eq!(endpoint["verdict"], "PASS");
+        assert!(endpoint["upper"].as_f64().unwrap() <= 0.01);
         let _ = fs::remove_file(path);
     }
 
@@ -703,6 +949,7 @@ mod tests {
                 command: Command::Analyze {
                     config: path.clone(),
                     assume_independent: true,
+                    dependence_tier: None,
                     max_support: 100_000,
                     max_intermediate: 100_000,
                     max_operations: 100_000,
@@ -750,6 +997,7 @@ mod tests {
                 command: Command::Analyze {
                     config: path.clone(),
                     assume_independent: true,
+                    dependence_tier: None,
                     max_support: 100_000,
                     max_intermediate: 100_000,
                     max_operations: 100_000,

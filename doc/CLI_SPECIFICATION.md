@@ -33,6 +33,14 @@ The numerical model encloses each parsed interior probability in its adjacent fl
 
 Verdicts are conditional on the supplied dependency distributions applying throughout their declared load ranges. Measured or empirical distributions without explicit statistical confidence bounds widen all endpoint metrics to `[0, 1]`, producing INCONCLUSIVE rather than treating a sample histogram as the true distribution. A workload profile whose request mix is not represented in the operation graph has the same conservative fallback. The result lists these conditions and the dependency evidence used. Unsupported joint behaviors and resource limits also remain inconclusive or unsupported; no approximation is silently treated as exact.
 
+### Current M3 dependence option
+
+`tailcheck analyze --config FILE --dependence-tier unrestricted` supports a root `call`, or a root `sequential`/`parallel_all` whose children are direct calls. Finite joint supports within internal state/work caps use a dual-certified joint LP; larger supports use conservative event-level Fréchet/union bounds. Other shapes return `UNSUPPORTED`; they are never passed through independent convolution.
+
+`tailcheck analyze --config FILE --dependence-tier resource-group` supports a root `parallel_all` of direct calls with slowdown models on every referenced dependency. Resource groups require `states = [{ id, probability_min, probability_max }, ...]` under `[resource_groups.ID]` and `conditional_outcomes = { STATE = [[duration_ms, probability, outcome], ...] }` under every member dependency. The conditional distributions must admit a common state-probability mixture matching the declared marginal. Calls are independent conditional on the shared state; dependence across groups remains unrestricted. Unsupported graph shapes and missing models return `UNSUPPORTED`.
+
+`--dependence-tier independent` is equivalent to the legacy `--assume-independent` option. The two flags conflict. Every result reports its selected `evidence_tier` and assumptions.
+
 ## M2 review fixes
 
 The CLI caps configuration input at 1 MiB while reading. The analyzer distinguishes `INVALID` for invalid distribution or missing reference (exit 3), `INCONCLUSIVE` for resource limits or missing independence (exit 2), and `UNSUPPORTED` for unsupported semantics (exit 4). The work cap is cumulative for each endpoint analysis.

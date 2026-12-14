@@ -1,35 +1,21 @@
-# Three evidence tiers
+# Dependence model
 
-## Scope
+## Evidence tiers
 
-Independent composition only when asserted. Resource-group tier samples latent common slowdown and mixes conditional risk; conditional independence and parameter ranges require evidence. Unrestricted tier uses marginals, union bounds or capped finite LP. Cross-group dependence must be modeled or bounded.
+Independent composition is valid only when the user explicitly asserts independence. Resource groups do not imply independence by themselves.
 
-## Design
+`--dependence-tier resource-group` applies to a root `parallel_all` of direct calls whose dependencies declare shared slowdown-state probability ranges and conditional outcome distributions. A dependency may use up to four resource-group factors and gives a distribution for every joint state assignment. The joint state probability set must admit a mixture preserving each declared marginal. Calls are combined conditionally only under explicit independence assertions. Dependencies affected by multiple groups use conservative min/max conditional event risks before Fréchet/union composition; no cross-group independence is inferred.
 
-Twenty all-of calls with p=.005: independence is 1-.995^20~9.54%; unrestricted interval [.5%,10%]. Proposal group model q?[.004,.0045], r=(.005-q)/(1-q), risk=q+(1-q)(1-(1-r)^20), approximately [1.445%,2.381%]. This is conditional, not universal.
+`--dependence-tier unrestricted` supports a direct call or a root sequence/parallel-all of direct calls. For finite supports under internal state/work caps, the analyzer optimizes endpoint events over all joint distributions matching the call marginals. Each bound comes from a dual LP solution whose feasibility is checked independently. Floating point input uncertainty and certificate residuals widen the answer. If the Cartesian state space exceeds the cap, the analyzer falls back to conservative event-level bounds. Other graph shapes return `UNSUPPORTED`.
 
-## Acceptance and status
+## Bounds
 
-LP mass variables are nonnegative, sum to one, match justified marginals and optimize miss probability. Exponential state growth requires caps, solver verification and conservative fallback.
+For event marginals `p_i`, a union lies between `max(p_i)` and `min(1, sum(p_i))`. This is the large-support fallback and may remain wide. The finite LP can tighten these bounds for direct sequential sums and parallel events without asserting independence.
 
+In the resource-group tier, conditional event risks are combined under conditional independence within a state, then mixed over the state probability ranges. Bounds between distinct groups use Fréchet/union bounds because their relationship is unknown.
 
-## Dependence tiers
+## Limits and evidence
 
-Independent composition is valid only when the model explicitly justifies independence for the relevant variables. A resource-group model can represent a shared latent slowdown, but its parameter range and conditional-independence assumptions require evidence. The unrestricted tier uses only justified marginals and computes conservative bounds.
+The LP caps joint states and aggregate optimization work; solver timeouts, numerical errors, or unverifiable certificates produce an inconclusive result. Slowdown models cap states and conditional support. Conditional distributions must be normalized, must match the declared state ids, and must admit a common state-probability mixture compatible with the declared marginal. Invalid models are rejected during contract validation.
 
-## Bounds and interpretation
-
-For events with marginal probabilities `p_i`, the union probability is at least `max(p_i)` and at most `min(1, sum(p_i))`. These bounds may be wide, which is useful information about missing dependence evidence. A tighter bound requires additional constraints supported by measurements or a defensible system model.
-
-## Implementation requirements
-
-Preserve shared branch conditions and group identity through IR lowering. Do not independently combine calls merely because they have different names. Solver limits, numerical error, and missing constraints must lead to an inconclusive outcome. M1 stores some structural metadata but implements none of these probability bounds.
-
-## M2 boundary
-
-M2 supports only explicitly asserted independent execution. The user-facing flag is an assumption and must be included in every result. If absent, multi-node analysis is inconclusive. Resource-group identifiers do not imply conditional independence. Resource-group and unrestricted bounds remain M3 work.
-
-
-## M2 dependency assumption
-
-M2 composes stochastic operations only after the user passes `--assume-independent`. This asserts independent dependency outcomes, repeated executions, repeat-count selection, and branch choices when each is sampled. This is a global modeling assertion; it is not inferred from resource groups. Shared named branch conditions are detected and rejected because an independence assertion over dependency executions does not define a joint law for a reused condition. M3 will add explicit dependence tiers and sound bounds; none are implemented by this branch.
+All outcomes remain conditional on the declared distributions, load ranges, slowdown-state ranges, and independence claims. Empirical confidence bounds and broader operation-graph semantics remain separate requirements.

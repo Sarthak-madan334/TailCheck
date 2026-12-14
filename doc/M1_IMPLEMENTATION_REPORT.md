@@ -12,12 +12,12 @@
 
 ## Verification status
 
-**Not verified.** This environment does not contain `cargo`, `rustc`, `rustfmt`, or `rust-analyzer`. Therefore build, formatting, Clippy, unit, integration, property, fixture, and documentation checks have not run. The code should be treated as a draft until CI is executed and any failures are repaired. No claim of passing tests or compilation is made.
+**Local checks passed; hosted CI remains outstanding.** The M1 checks were subsequently run from the workspace using the installed WSL Rust toolchain. Current analyzer-wide verification is recorded in [M3 implementation report](M3_IMPLEMENTATION_REPORT.md). The original environment limitation is retained below as historical context only.
 
-CI is configured to run `cargo fmt --all -- --check`, `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `cargo doc --workspace --no-deps` on Ubuntu, Windows, and macOS.
+CI is configured to run `cargo fmt --all -- --check`, `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `cargo doc --workspace --no-deps` on Ubuntu, Windows, and macOS. Local success does not replace hosted CI.
 
 ## Scope boundary and review notes
 
 M1 validates inputs and structural consistency only. The offered-load calculation follows operation structure: sequential/parallel call multiplicities add; repeat count distributions and branch/mixture arms use expected multiplicities; retry and hedge conservatively account for maximum attempts/both paths. It checks the resulting estimate against the contract's declared load range. This is a conservative schema check, not queueing analysis, distribution composition, p99 calculation, confidence estimation, dependence modeling, or SLO verdict. Runtime cancellation semantics and empirical quality are not inferred.
 
-No changes have been pushed. M1 should not be considered complete until the listed CI checks pass.
+M1 is complete for its documented scope based on the local checks above. Hosted CI on the active PR remains the final cross-platform release gate.

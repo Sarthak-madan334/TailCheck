@@ -6,7 +6,7 @@ Results depend on workload, load, deployment, contract accuracy, outcome definit
 
 ## Design
 
-Initial Python is narrow; dynamic dispatch, broad framework injection, callbacks and unbounded loops unsupported. Finite LP grows exponentially. Numerical proof/solver assurance not implemented. Git matching can be ambiguous.
+Initial Python is narrow; dynamic dispatch, broad framework injection, callbacks and unbounded loops unsupported. Finite LP grows exponentially and uses hard state/work caps. The solver is not trusted as the bound: TailCheck checks dual feasibility and encloses certificate arithmetic with outward rounding. This validates arithmetic over binary floating-point inputs, not whether supplied contracts match production. Git matching can be ambiguous.
 
 ## Acceptance and status
 
@@ -28,3 +28,7 @@ Every later result must state workload, load range, deployment, provenance, depe
 ## M2 limits
 
 M2 composes finite supports under the explicit independent-execution assumption. Bounded unknown repeat counts, multiple branch conditions without a joint law, and continuing timeout or hedge work are unsupported. The CLI caps support, intermediate size, operation visits, and work. Outward-rounded numerical bounds enclose the parsed probability values under standard correctly rounded binary floating-point arithmetic; they do not account for errors or drift in the source evidence itself. No queueing, statistical confidence, production cancellation side effects, or correlated dependence tier is calculated.
+
+## Current M3 limits
+
+Unrestricted analysis handles a root direct call or a root sequence/parallel-all of direct calls. Small finite supports use a capped joint LP with checked dual certificates; larger supports fall back to sound marginal Fréchet/union bounds, which may be wide. Nested unrestricted graphs remain unsupported and are reported explicitly. The resource-group tier handles root `parallel_all` direct calls and supports up to four state factors for a dependency; dependencies spanning multiple groups use conservative event risk extrema before Fréchet/union composition. Cross-group dependence remains unknown. The M2 independence tier remains separate and must be selected explicitly.

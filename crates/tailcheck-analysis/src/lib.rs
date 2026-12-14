@@ -1,7 +1,9 @@
 //! Outcome-aware finite PMF composition. Composition requires an explicit independence assertion.
+use microlp::{ComparisonOp, OptimizationDirection, Problem, SolutionStatus};
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 use tailcheck_contracts::{ContractSet, EndpointSlo, has_normalized_probability_mass};
 use tailcheck_ir::{
     CancelPolicy, CountSpec, EndpointId, ExecutionGraph, NodeId, Operation, Outcome, RepeatMode,
@@ -32,6 +34,13 @@ pub struct ProbabilityBounds {
     pub lower: f64,
     pub upper: f64,
 }
+/// Event-level bounds that do not require a joint call distribution.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct EndpointBounds {
+    pub deadline_miss: ProbabilityBounds,
+    pub latency_miss: ProbabilityBounds,
+    pub unsuccessful: ProbabilityBounds,
+}
 #[derive(Clone, Debug, PartialEq)]
 pub enum AnalysisError {
     Empty,
@@ -49,6 +58,7 @@ pub struct Limits {
     pub max_intermediate: usize,
     pub max_operations: usize,
     pub max_work: usize,
+    pub max_joint_states: usize,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -57,6 +67,7 @@ impl Default for Limits {
             max_intermediate: 100_000,
             max_operations: 100_000,
             max_work: 1_000_000,
+            max_joint_states: 16_384,
         }
     }
 }
@@ -362,6 +373,770 @@ pub fn evaluate_endpoint(
     };
     let bounds = pmf.deadline_miss(_endpoint.deadline_ms);
     Ok((pmf, bounds))
+}
+
+/// Bounds a root call, sequence, or parallel-all of direct calls without
+/// assuming dependence. More complex graphs are rejected rather than composed
+/// as if their child distributions were independent.
+pub fn evaluate_unrestricted_direct_calls(
+    endpoint_id: &EndpointId,
+    endpoint: &EndpointSlo,
+    graph: &ExecutionGraph,
+    contracts: &ContractSet,
+    limits: Limits,
+) -> Result<EndpointBounds, AnalysisError> {
+    let _scope =
+        ENDPOINT_WORK.with(|counter| WorkScope(counter.replace(Some((0, limits.max_work)))));
+    let root = graph
+        .roots
+        .get(endpoint_id)
+        .ok_or_else(|| AnalysisError::MissingReference(format!("endpoint {endpoint_id}")))?;
+    if limits.max_operations == 0 {
+        return Err(AnalysisError::WorkLimit);
+    }
+    charge_work(1)?;
+    let root_node = graph
+        .nodes
+        .get(root)
+        .ok_or_else(|| AnalysisError::MissingReference(root.to_string()))?;
+    let (calls, parallel) = match &root_node.operation {
+        Operation::Call { contract } => (vec![contract], true),
+        Operation::ParallelAll { children } => {
+            if children.is_empty() {
+                return Err(AnalysisError::Empty);
+            }
+            if children
+                .len()
+                .checked_add(1)
+                .is_none_or(|count| count > limits.max_operations)
+            {
+                return Err(AnalysisError::WorkLimit);
+            }
+            let mut calls = Vec::with_capacity(children.len());
+            for child in children {
+                let node = graph
+                    .nodes
+                    .get(child)
+                    .ok_or_else(|| AnalysisError::MissingReference(child.to_string()))?;
+                match &node.operation {
+                    Operation::Call { contract } => calls.push(contract),
+                    _ => {
+                        return Err(AnalysisError::Unsupported(
+                            "unrestricted bounds currently support only direct calls under a root parallel_all".into(),
+                        ));
+                    }
+                }
+            }
+            (calls, true)
+        }
+        Operation::Sequential { children } => {
+            if children.is_empty() {
+                return Err(AnalysisError::Empty);
+            }
+            if children
+                .len()
+                .checked_add(1)
+                .is_none_or(|count| count > limits.max_operations)
+            {
+                return Err(AnalysisError::WorkLimit);
+            }
+            let mut calls = Vec::with_capacity(children.len());
+            for child in children {
+                let node = graph
+                    .nodes
+                    .get(child)
+                    .ok_or_else(|| AnalysisError::MissingReference(child.to_string()))?;
+                match &node.operation {
+                    Operation::Call { contract } => calls.push(contract),
+                    _ => {
+                        return Err(AnalysisError::Unsupported(
+                            "unrestricted bounds currently support only direct calls under a root sequence or parallel_all".into(),
+                        ));
+                    }
+                }
+            }
+            (calls, false)
+        }
+        _ => {
+            return Err(AnalysisError::Unsupported(
+                "unrestricted bounds currently support a call or root sequence/parallel_all of direct calls".into(),
+            ));
+        }
+    };
+
+    let call_count = calls.len();
+    let mut pmfs = Vec::with_capacity(call_count);
+    let mut definite_deadline_events = Vec::with_capacity(call_count);
+    let mut possible_deadline_events = Vec::with_capacity(call_count);
+    let mut definite_latency_events = Vec::with_capacity(call_count);
+    let mut possible_latency_events = Vec::with_capacity(call_count);
+    let mut failure_events = Vec::with_capacity(call_count);
+    let sequential_threshold = if parallel {
+        endpoint.deadline_ms
+    } else {
+        endpoint.deadline_ms / u64::try_from(call_count).map_err(|_| AnalysisError::WorkLimit)?
+    };
+    for contract_id in calls {
+        let contract = contracts
+            .dependencies
+            .get(contract_id)
+            .ok_or_else(|| AnalysisError::MissingReference(contract_id.to_string()))?;
+        if contract.outcomes.len() > limits.max_support
+            || contract.outcomes.len() > limits.max_intermediate
+        {
+            return Err(AnalysisError::SupportLimit {
+                needed: contract.outcomes.len(),
+                limit: limits.max_support.min(limits.max_intermediate),
+            });
+        }
+        charge_work(contract.outcomes.len())?;
+        let pmf = Pmf::new(
+            contract
+                .outcomes
+                .iter()
+                .map(|outcome| Mass {
+                    duration_ms: outcome.0,
+                    probability: outcome.1,
+                    outcome: outcome.2,
+                })
+                .collect(),
+        )?;
+        let deadline_miss = pmf.deadline_miss(endpoint.deadline_ms);
+        let possible_deadline = if parallel {
+            deadline_miss
+        } else {
+            pmf.probability_for(|mass| {
+                mass.duration_ms > sequential_threshold || mass.outcome != Outcome::Success
+            })
+        };
+        let latency_miss = pmf.latency_miss(endpoint.deadline_ms);
+        let possible_latency = if parallel {
+            latency_miss
+        } else {
+            pmf.probability_for(|mass| mass.duration_ms > sequential_threshold)
+        };
+        definite_deadline_events.push(deadline_miss);
+        possible_deadline_events.push(possible_deadline);
+        definite_latency_events.push(if parallel || pmfs.is_empty() {
+            latency_miss
+        } else {
+            ProbabilityBounds {
+                lower: 0.0,
+                upper: 0.0,
+            }
+        });
+        possible_latency_events.push(possible_latency);
+        failure_events.push(pmf.unsuccessful());
+        pmfs.push(pmf);
+    }
+    let mut joint_state_count = 1usize;
+    for pmf in &pmfs {
+        joint_state_count = joint_state_count.saturating_mul(pmf.masses.len());
+        if joint_state_count > limits.max_joint_states {
+            break;
+        }
+    }
+    if joint_state_count > limits.max_joint_states {
+        return Ok(EndpointBounds {
+            deadline_miss: ProbabilityBounds {
+                lower: frechet_union_bounds(&definite_deadline_events)?.lower,
+                upper: frechet_union_bounds(&possible_deadline_events)?.upper,
+            },
+            latency_miss: ProbabilityBounds {
+                lower: frechet_union_bounds(&definite_latency_events)?.lower,
+                upper: frechet_union_bounds(&possible_latency_events)?.upper,
+            },
+            unsuccessful: frechet_union_bounds(&failure_events)?,
+        });
+    }
+    let deadline_miss = joint_event_bounds(
+        &pmfs,
+        |state| {
+            if parallel {
+                state.iter().any(|mass| {
+                    mass.duration_ms > endpoint.deadline_ms || mass.outcome != Outcome::Success
+                })
+            } else {
+                let mut elapsed = 0u128;
+                for mass in state {
+                    elapsed += u128::from(mass.duration_ms);
+                    if mass.outcome != Outcome::Success {
+                        return true;
+                    }
+                }
+                elapsed > u128::from(endpoint.deadline_ms)
+            }
+        },
+        limits,
+    )?;
+    let latency_miss = joint_event_bounds(
+        &pmfs,
+        |state| {
+            if parallel {
+                state
+                    .iter()
+                    .any(|mass| mass.duration_ms > endpoint.deadline_ms)
+            } else {
+                let mut elapsed = 0u128;
+                for mass in state {
+                    elapsed += u128::from(mass.duration_ms);
+                    if mass.outcome != Outcome::Success {
+                        break;
+                    }
+                }
+                elapsed > u128::from(endpoint.deadline_ms)
+            }
+        },
+        limits,
+    )?;
+    let unsuccessful = joint_event_bounds(
+        &pmfs,
+        |state| state.iter().any(|mass| mass.outcome != Outcome::Success),
+        limits,
+    )?;
+    Ok(EndpointBounds {
+        deadline_miss,
+        latency_miss,
+        unsuccessful,
+    })
+}
+
+/// Evaluates a root `parallel_all` using declared shared slowdown states.
+/// Calls within one group are conditionally independent in each state; group
+/// events remain unrestricted relative to other groups and are Frechet-bounded.
+pub fn evaluate_resource_group_parallel_calls(
+    endpoint_id: &EndpointId,
+    endpoint: &EndpointSlo,
+    graph: &ExecutionGraph,
+    contracts: &ContractSet,
+    limits: Limits,
+) -> Result<EndpointBounds, AnalysisError> {
+    let _scope =
+        ENDPOINT_WORK.with(|counter| WorkScope(counter.replace(Some((0, limits.max_work)))));
+    let root = graph
+        .roots
+        .get(endpoint_id)
+        .ok_or_else(|| AnalysisError::MissingReference(format!("endpoint {endpoint_id}")))?;
+    let root_node = graph
+        .nodes
+        .get(root)
+        .ok_or_else(|| AnalysisError::MissingReference(root.to_string()))?;
+    let Operation::ParallelAll { children } = &root_node.operation else {
+        return Err(AnalysisError::Unsupported(
+            "resource-group tier currently supports a root parallel_all of direct calls".into(),
+        ));
+    };
+    if children.is_empty() {
+        return Err(AnalysisError::Empty);
+    }
+    if children
+        .len()
+        .checked_add(1)
+        .is_none_or(|count| count > limits.max_operations)
+    {
+        return Err(AnalysisError::WorkLimit);
+    }
+    let mut grouped_calls = BTreeMap::<
+        tailcheck_ir::ResourceGroupId,
+        Vec<&tailcheck_contracts::DependencyContract>,
+    >::new();
+    let mut calls_for_fallback = Vec::with_capacity(children.len());
+    let mut has_multi_group_dependency = false;
+    for child in children {
+        let node = graph
+            .nodes
+            .get(child)
+            .ok_or_else(|| AnalysisError::MissingReference(child.to_string()))?;
+        let Operation::Call { contract } = &node.operation else {
+            return Err(AnalysisError::Unsupported(
+                "resource-group tier currently supports only direct calls under a root parallel_all".into(),
+            ));
+        };
+        let contract = contracts
+            .dependencies
+            .get(contract)
+            .ok_or_else(|| AnalysisError::MissingReference(contract.to_string()))?;
+        if contract.slowdown_states.is_none() {
+            return Err(AnalysisError::Unsupported(format!(
+                "dependency {} has no resource-group slowdown model",
+                contract.id
+            )));
+        }
+        if !contract.conditional_independence {
+            return Err(AnalysisError::Unsupported(format!(
+                "dependency {} does not assert conditional independence within its resource group",
+                contract.id
+            )));
+        }
+        has_multi_group_dependency |= !contract.additional_resource_groups.is_empty();
+        calls_for_fallback.push(contract);
+        grouped_calls
+            .entry(contract.resource_group.clone())
+            .or_default()
+            .push(contract);
+    }
+
+    if has_multi_group_dependency {
+        let mut deadline_events = Vec::with_capacity(calls_for_fallback.len());
+        let mut latency_events = Vec::with_capacity(calls_for_fallback.len());
+        let mut failure_events = Vec::with_capacity(calls_for_fallback.len());
+        for contract in calls_for_fallback {
+            if contract.conditional_outcomes.is_empty() {
+                return Err(AnalysisError::Unsupported(format!(
+                    "dependency {} lacks joint slowdown-state conditional outcomes",
+                    contract.id
+                )));
+            }
+            let mut deadline = ProbabilityBounds {
+                lower: 1.0,
+                upper: 0.0,
+            };
+            let mut latency = deadline;
+            let mut failure = deadline;
+            for rows in contract.conditional_outcomes.values() {
+                if rows.len() > limits.max_support || rows.len() > limits.max_intermediate {
+                    return Err(AnalysisError::SupportLimit {
+                        needed: rows.len(),
+                        limit: limits.max_support.min(limits.max_intermediate),
+                    });
+                }
+                charge_work(rows.len())?;
+                let pmf = Pmf::new(
+                    rows.iter()
+                        .map(|outcome| Mass {
+                            duration_ms: outcome.0,
+                            probability: outcome.1,
+                            outcome: outcome.2,
+                        })
+                        .collect(),
+                )?;
+                let event = pmf.deadline_miss(endpoint.deadline_ms);
+                deadline.lower = deadline.lower.min(event.lower);
+                deadline.upper = deadline.upper.max(event.upper);
+                let event = pmf.latency_miss(endpoint.deadline_ms);
+                latency.lower = latency.lower.min(event.lower);
+                latency.upper = latency.upper.max(event.upper);
+                let event = pmf.unsuccessful();
+                failure.lower = failure.lower.min(event.lower);
+                failure.upper = failure.upper.max(event.upper);
+            }
+            deadline_events.push(deadline);
+            latency_events.push(latency);
+            failure_events.push(failure);
+        }
+        return Ok(EndpointBounds {
+            deadline_miss: frechet_union_bounds(&deadline_events)?,
+            latency_miss: frechet_union_bounds(&latency_events)?,
+            unsuccessful: frechet_union_bounds(&failure_events)?,
+        });
+    }
+
+    let mut group_deadline = Vec::with_capacity(grouped_calls.len());
+    let mut group_latency = Vec::with_capacity(grouped_calls.len());
+    let mut group_failure = Vec::with_capacity(grouped_calls.len());
+    for (group_id, calls) in grouped_calls {
+        let states = calls[0]
+            .slowdown_states
+            .as_ref()
+            .ok_or_else(|| AnalysisError::Unsupported("missing slowdown states".into()))?;
+        if states.is_empty()
+            || states.len() > 64
+            || states.iter().any(|state| {
+                !state.probability_min.is_finite()
+                    || !state.probability_max.is_finite()
+                    || state.probability_min < 0.0
+                    || state.probability_min > state.probability_max
+                    || state.probability_max > 1.0
+            })
+            || states
+                .iter()
+                .map(|state| state.probability_min)
+                .sum::<f64>()
+                > 1.0
+            || states
+                .iter()
+                .map(|state| state.probability_max)
+                .sum::<f64>()
+                < 1.0
+        {
+            return Err(AnalysisError::InvalidProbability);
+        }
+        for contract in &calls[1..] {
+            if contract.slowdown_states.as_ref() != Some(states) {
+                return Err(AnalysisError::Unsupported(format!(
+                    "inconsistent slowdown model in resource group {group_id}"
+                )));
+            }
+        }
+        let mut deadline_lower = 0.0f64;
+        let mut deadline_upper = 0.0f64;
+        let mut latency_lower = 0.0f64;
+        let mut latency_upper = 0.0f64;
+        let mut failure_lower = 0.0f64;
+        let mut failure_upper = 0.0f64;
+        let verification_margin = next_up((states.len() as f64 + 2.0) * 64.0 * f64::EPSILON);
+        for state in states {
+            let mut deadline_events = Vec::with_capacity(calls.len());
+            let mut latency_events = Vec::with_capacity(calls.len());
+            let mut failure_events = Vec::with_capacity(calls.len());
+            for contract in &calls {
+                let rows = contract
+                    .conditional_outcomes
+                    .get(&state.id)
+                    .ok_or_else(|| {
+                        AnalysisError::Unsupported(format!(
+                            "dependency {} lacks conditional outcomes for state {}",
+                            contract.id, state.id
+                        ))
+                    })?;
+                if rows.len() > limits.max_support || rows.len() > limits.max_intermediate {
+                    return Err(AnalysisError::SupportLimit {
+                        needed: rows.len(),
+                        limit: limits.max_support.min(limits.max_intermediate),
+                    });
+                }
+                charge_work(rows.len())?;
+                let pmf = Pmf::new(
+                    rows.iter()
+                        .map(|outcome| Mass {
+                            duration_ms: outcome.0,
+                            probability: outcome.1,
+                            outcome: outcome.2,
+                        })
+                        .collect(),
+                )?;
+                deadline_events.push(pmf.deadline_miss(endpoint.deadline_ms));
+                latency_events.push(pmf.latency_miss(endpoint.deadline_ms));
+                failure_events.push(pmf.unsuccessful());
+            }
+            let deadline = independent_union_bounds(&deadline_events)?;
+            let latency = independent_union_bounds(&latency_events)?;
+            let failure = independent_union_bounds(&failure_events)?;
+            let state_lower = (state.probability_min - verification_margin).max(0.0);
+            let state_upper = (state.probability_max + verification_margin).min(1.0);
+            deadline_lower = next_down(deadline_lower + state_lower * deadline.lower).max(0.0);
+            deadline_upper = next_up(deadline_upper + state_upper * deadline.upper).min(1.0);
+            latency_lower = next_down(latency_lower + state_lower * latency.lower).max(0.0);
+            latency_upper = next_up(latency_upper + state_upper * latency.upper).min(1.0);
+            failure_lower = next_down(failure_lower + state_lower * failure.lower).max(0.0);
+            failure_upper = next_up(failure_upper + state_upper * failure.upper).min(1.0);
+        }
+        let mixture_margin = next_up(verification_margin * states.len() as f64);
+        group_deadline.push(ProbabilityBounds {
+            lower: (deadline_lower - mixture_margin).max(0.0),
+            upper: (deadline_upper + mixture_margin).min(1.0),
+        });
+        group_latency.push(ProbabilityBounds {
+            lower: (latency_lower - mixture_margin).max(0.0),
+            upper: (latency_upper + mixture_margin).min(1.0),
+        });
+        group_failure.push(ProbabilityBounds {
+            lower: (failure_lower - mixture_margin).max(0.0),
+            upper: (failure_upper + mixture_margin).min(1.0),
+        });
+    }
+    let union = |events: &[ProbabilityBounds]| -> Result<ProbabilityBounds, AnalysisError> {
+        if events.is_empty() {
+            return Err(AnalysisError::Empty);
+        }
+        let lower = events.iter().map(|event| event.lower).fold(0.0, f64::max);
+        let upper = events
+            .iter()
+            .fold(0.0, |sum, event| next_up(sum + event.upper).min(1.0));
+        Ok(ProbabilityBounds { lower, upper })
+    };
+    Ok(EndpointBounds {
+        deadline_miss: union(&group_deadline)?,
+        latency_miss: union(&group_latency)?,
+        unsuccessful: union(&group_failure)?,
+    })
+}
+
+fn independent_union_bounds(
+    events: &[ProbabilityBounds],
+) -> Result<ProbabilityBounds, AnalysisError> {
+    if events.is_empty() {
+        return Err(AnalysisError::Empty);
+    }
+    let mut none_lower = 1.0;
+    let mut none_upper = 1.0;
+    for event in events {
+        if !event.lower.is_finite()
+            || !event.upper.is_finite()
+            || event.lower < 0.0
+            || event.lower > event.upper
+            || event.upper > 1.0
+        {
+            return Err(AnalysisError::InvalidProbability);
+        }
+        none_lower = next_down(none_lower * next_down(1.0 - event.upper)).max(0.0);
+        none_upper = next_up(none_upper * next_up(1.0 - event.lower)).min(1.0);
+    }
+    Ok(ProbabilityBounds {
+        lower: next_down(1.0 - none_upper).max(0.0),
+        upper: next_up(1.0 - none_lower).min(1.0),
+    })
+}
+
+/// Computes conservative bounds for the union of events with bounded marginals.
+pub fn frechet_union_bounds(
+    events: &[ProbabilityBounds],
+) -> Result<ProbabilityBounds, AnalysisError> {
+    if events.is_empty() {
+        return Err(AnalysisError::Empty);
+    }
+    let mut lower: f64 = 0.0;
+    let mut upper: f64 = 0.0;
+    for event in events {
+        if !event.lower.is_finite()
+            || !event.upper.is_finite()
+            || event.lower < 0.0
+            || event.lower > event.upper
+            || event.upper > 1.0
+        {
+            return Err(AnalysisError::InvalidProbability);
+        }
+        lower = lower.max(event.lower);
+        upper = next_up(upper + event.upper).min(1.0);
+    }
+    Ok(ProbabilityBounds { lower, upper })
+}
+
+/// Optimizes a Boolean endpoint event over all joint laws with the supplied
+/// finite marginals. The reported interval comes from independently checked
+/// dual feasible solutions; an unverified solver result is never returned.
+fn joint_event_bounds(
+    pmfs: &[Pmf],
+    event_by_state: impl Fn(&[Mass]) -> bool,
+    limits: Limits,
+) -> Result<ProbabilityBounds, AnalysisError> {
+    if pmfs.is_empty() {
+        return Err(AnalysisError::Empty);
+    }
+    let mut state_count = 1usize;
+    for pmf in pmfs {
+        if pmf.masses.is_empty() {
+            return Err(AnalysisError::Empty);
+        }
+        state_count = state_count
+            .checked_mul(pmf.masses.len())
+            .ok_or(AnalysisError::WorkLimit)?;
+        if state_count > limits.max_joint_states {
+            return Err(AnalysisError::SupportLimit {
+                needed: state_count,
+                limit: limits.max_joint_states,
+            });
+        }
+    }
+    let marginal_rows = pmfs.iter().try_fold(0usize, |total, pmf| {
+        total
+            .checked_add(pmf.masses.len().saturating_sub(1))
+            .ok_or(AnalysisError::WorkLimit)
+    })?;
+    let row_count = 1usize
+        .checked_add(marginal_rows)
+        .ok_or(AnalysisError::WorkLimit)?;
+    let model_work = state_count
+        .checked_mul(row_count)
+        .ok_or(AnalysisError::WorkLimit)?;
+    let total_work = model_work.checked_mul(6).ok_or(AnalysisError::WorkLimit)?;
+    if total_work > limits.max_work {
+        return Err(AnalysisError::WorkLimit);
+    }
+    charge_work(total_work)?;
+
+    let mut rhs = Vec::with_capacity(row_count);
+    rhs.push(1.0);
+    let mut probability_uncertainty = 0.0f64;
+    for pmf in pmfs {
+        let total = pmf.masses.iter().map(|mass| mass.probability).sum::<f64>();
+        if !total.is_finite() || total <= 0.0 {
+            return Err(AnalysisError::InvalidProbability);
+        }
+        let mut marginals = pmf
+            .masses
+            .iter()
+            .map(|mass| mass.probability / total)
+            .collect::<Vec<_>>();
+        let last = marginals.len() - 1;
+        marginals[last] = 1.0 - marginals[..last].iter().sum::<f64>();
+        if !marginals[last].is_finite() || !(0.0..=1.0).contains(&marginals[last]) {
+            return Err(AnalysisError::InvalidProbability);
+        }
+        for (index, _) in pmf.masses.iter().enumerate() {
+            let nominal = marginals[index];
+            let bounds = pmf.probability_bounds[index];
+            probability_uncertainty = next_up(
+                probability_uncertainty
+                    + (nominal - bounds.lower)
+                        .abs()
+                        .max((bounds.upper - nominal).abs()),
+            );
+        }
+        rhs.extend(marginals.iter().take(last).copied());
+    }
+    let mut objectives = Vec::with_capacity(state_count);
+
+    let mut row_offsets = Vec::with_capacity(pmfs.len());
+    let mut offset = 1usize;
+    for pmf in pmfs {
+        row_offsets.push(offset);
+        offset = offset
+            .checked_add(pmf.masses.len().saturating_sub(1))
+            .ok_or(AnalysisError::WorkLimit)?;
+    }
+    for mut state in 0..state_count {
+        let mut selected = Vec::with_capacity(pmfs.len());
+        for pmf in pmfs {
+            let index = state % pmf.masses.len();
+            state /= pmf.masses.len();
+            selected.push(pmf.masses[index]);
+        }
+        objectives.push(f64::from(event_by_state(&selected)));
+    }
+
+    let lower = certified_joint_bound(pmfs, &rhs, &row_offsets, &objectives, false)?;
+    let upper = certified_joint_bound(pmfs, &rhs, &row_offsets, &objectives, true)?;
+    let lower = (lower - probability_uncertainty).max(0.0);
+    let upper = (upper + probability_uncertainty).min(1.0);
+    if lower > upper {
+        return Err(AnalysisError::InvalidProbability);
+    }
+    Ok(ProbabilityBounds { lower, upper })
+}
+
+fn certified_joint_bound(
+    pmfs: &[Pmf],
+    rhs: &[f64],
+    row_offsets: &[usize],
+    objectives: &[f64],
+    maximize_event: bool,
+) -> Result<f64, AnalysisError> {
+    // The dual has one free variable per normalization/marginal equality.
+    let direction = if maximize_event {
+        OptimizationDirection::Minimize
+    } else {
+        OptimizationDirection::Maximize
+    };
+    let mut problem = Problem::new(direction);
+    problem.set_time_limit(Duration::from_millis(100));
+    let dual = rhs
+        .iter()
+        .map(|value| problem.add_var(*value, (f64::NEG_INFINITY, f64::INFINITY)))
+        .collect::<Vec<_>>();
+    let mut state_count = 1usize;
+    for pmf in pmfs {
+        state_count = state_count
+            .checked_mul(pmf.masses.len())
+            .ok_or(AnalysisError::WorkLimit)?;
+    }
+    for (state_id, event_value) in objectives.iter().enumerate() {
+        let mut state = state_id;
+        // Each atom constraint contains the normalization dual plus at most
+        // one selected marginal per call; rhs may include every support row.
+        let mut terms = Vec::with_capacity(pmfs.len().saturating_add(1));
+        terms.push((dual[0], 1.0));
+        for (call_index, pmf) in pmfs.iter().enumerate() {
+            let outcome_index = state % pmf.masses.len();
+            state /= pmf.masses.len();
+            if outcome_index + 1 < pmf.masses.len() {
+                terms.push((dual[row_offsets[call_index] + outcome_index], 1.0));
+            }
+        }
+        let (comparison, value) = if maximize_event {
+            (ComparisonOp::Ge, *event_value)
+        } else {
+            (ComparisonOp::Le, *event_value)
+        };
+        problem.add_constraint(terms, comparison, value);
+    }
+    let outcome = problem.solve().map_err(|error| {
+        AnalysisError::Unsupported(format!("joint LP did not solve: {error:?}"))
+    })?;
+    let solution = outcome
+        .into_solution()
+        .map_err(|_| AnalysisError::Unsupported("joint LP was interrupted".into()))?;
+    if solution.status() != SolutionStatus::Optimal {
+        return Err(AnalysisError::Unsupported(
+            "joint LP optimality was not proven".into(),
+        ));
+    }
+
+    let dual_values = dual
+        .iter()
+        .map(|var| solution.var_value_raw(*var))
+        .collect::<Vec<_>>();
+    if dual_values.iter().any(|value| !value.is_finite()) {
+        return Err(AnalysisError::Unsupported(
+            "joint LP returned a non-finite certificate".into(),
+        ));
+    }
+
+    // Enclose every dual left-hand-side sum with outward-rounded interval
+    // arithmetic. A heuristic `n * EPSILON` margin can understate the true
+    // accumulated error, especially for long sums and cancellation.
+    let mut max_violation = 0.0f64;
+    for (state_id, event_value) in objectives.iter().enumerate() {
+        let mut state = state_id;
+        let mut lhs_lower = dual_values[0];
+        let mut lhs_upper = dual_values[0];
+        for (call_index, pmf) in pmfs.iter().enumerate() {
+            let outcome_index = state % pmf.masses.len();
+            state /= pmf.masses.len();
+            if outcome_index + 1 < pmf.masses.len() {
+                let term = dual_values[row_offsets[call_index] + outcome_index];
+                lhs_lower = next_down(lhs_lower + term);
+                lhs_upper = next_up(lhs_upper + term);
+            }
+        }
+        if !lhs_lower.is_finite() || !lhs_upper.is_finite() {
+            return Err(AnalysisError::Unsupported(
+                "joint LP certificate overflowed".into(),
+            ));
+        }
+        let violation_upper = if maximize_event {
+            if lhs_lower >= *event_value {
+                0.0
+            } else {
+                next_up(*event_value - lhs_lower)
+            }
+        } else {
+            if lhs_upper <= *event_value {
+                0.0
+            } else {
+                next_up(lhs_upper - *event_value)
+            }
+        };
+        max_violation = next_up(max_violation.max(violation_upper));
+    }
+    let mut objective_lower = 0.0f64;
+    let mut objective_upper = 0.0f64;
+    for (coefficient, value) in rhs.iter().zip(&dual_values) {
+        let product = coefficient * value;
+        if !product.is_finite() {
+            return Err(AnalysisError::Unsupported(
+                "joint LP certificate objective overflowed".into(),
+            ));
+        }
+        objective_lower = next_down(objective_lower + next_down(product));
+        objective_upper = next_up(objective_upper + next_up(product));
+    }
+    if !objective_lower.is_finite() || !objective_upper.is_finite() {
+        return Err(AnalysisError::Unsupported(
+            "joint LP certificate objective overflowed".into(),
+        ));
+    }
+    let bound = if maximize_event {
+        next_up(objective_upper + max_violation).min(1.0)
+    } else {
+        next_down(objective_lower - max_violation).max(0.0)
+    };
+    if !bound.is_finite() {
+        return Err(AnalysisError::Unsupported(
+            "joint LP certificate was not finite".into(),
+        ));
+    }
+    Ok(bound)
 }
 
 fn evaluate_node(
@@ -984,6 +1759,81 @@ mod tests {
         )
     }
 
+    fn evaluate_manual_unrestricted(
+        root: NodeId,
+        nodes: BTreeMap<NodeId, tailcheck_ir::Node>,
+        dependencies: BTreeMap<tailcheck_ir::DependencyId, tailcheck_contracts::DependencyContract>,
+        limits: Limits,
+    ) -> Result<EndpointBounds, AnalysisError> {
+        let endpoint = EndpointId::new("unrestricted_endpoint").unwrap();
+        let workload = tailcheck_ir::WorkloadId::new("unrestricted_workload").unwrap();
+        let graph = ExecutionGraph {
+            roots: BTreeMap::from([(endpoint.clone(), root)]),
+            nodes,
+            conditions: BTreeMap::new(),
+            edges: vec![],
+            dependency_uses: vec![],
+        };
+        let contracts = ContractSet {
+            workloads: BTreeMap::new(),
+            resource_groups: BTreeMap::new(),
+            dependencies,
+            endpoints: BTreeMap::new(),
+        };
+        evaluate_unrestricted_direct_calls(
+            &endpoint,
+            &EndpointSlo {
+                workload,
+                deadline_ms: 10,
+                max_miss_probability: 0.01,
+            },
+            &graph,
+            &contracts,
+            limits,
+        )
+    }
+
+    fn synthetic_contract(
+        id: &str,
+        outcomes: Vec<(u64, f64, Outcome)>,
+    ) -> tailcheck_contracts::DependencyContract {
+        use tailcheck_contracts::{DependencyContract, LoadRange, MeasurementMetadata, Provenance};
+        DependencyContract {
+            id: tailcheck_ir::DependencyId::new(id).unwrap(),
+            workload: tailcheck_ir::WorkloadId::new("unrestricted_workload").unwrap(),
+            load_rps: 1.0,
+            load_range: LoadRange {
+                min_rps: 1.0,
+                max_rps: 1.0,
+            },
+            load_assumptions: None,
+            resource_group: tailcheck_ir::ResourceGroupId::new("group").unwrap(),
+            additional_resource_groups: Vec::new(),
+            additional_slowdown_states: BTreeMap::new(),
+            slowdown_states: None,
+            conditional_independence: false,
+            conditional_outcomes: BTreeMap::new(),
+            provenance: Provenance::Synthetic {
+                source: "unit test".into(),
+            },
+            measurement: MeasurementMetadata {
+                window: "unit test".into(),
+                sample_count: 0,
+                observed_load: LoadRange {
+                    min_rps: 1.0,
+                    max_rps: 1.0,
+                },
+                expires_at: None,
+            },
+            outcomes: outcomes
+                .into_iter()
+                .map(|(duration, probability, outcome)| {
+                    tailcheck_contracts::OutcomePoint(duration, probability, outcome)
+                })
+                .collect(),
+        }
+    }
+
     // Small reference model: enumerate raw atoms and aggregate exact f64 fixture weights.
     // It deliberately does not call Pmf constructors, composition, mixing, or retry helpers.
     fn oracle_add(distribution: &mut ExactDistribution, key: (u64, Outcome), p: f64) {
@@ -1201,6 +2051,496 @@ mod tests {
     }
 
     #[test]
+    fn unrestricted_twenty_call_fanout_matches_frechet_example() {
+        use tailcheck_ir::{Node, Operation};
+        let mut nodes = BTreeMap::new();
+        let mut dependencies = BTreeMap::new();
+        let mut children = Vec::new();
+        for index in 0..20 {
+            let suffix = format!("{index}");
+            let node_id = NodeId::new(format!("call_{suffix}")).unwrap();
+            let contract_id = tailcheck_ir::DependencyId::new(format!("dep_{suffix}")).unwrap();
+            nodes.insert(
+                node_id.clone(),
+                Node {
+                    id: node_id.clone(),
+                    source: None,
+                    operation: Operation::Call {
+                        contract: contract_id.clone(),
+                    },
+                },
+            );
+            dependencies.insert(
+                contract_id.clone(),
+                synthetic_contract(
+                    contract_id.as_str(),
+                    vec![(1, 0.995, Outcome::Success), (11, 0.005, Outcome::Success)],
+                ),
+            );
+            children.push(node_id);
+        }
+        let root = NodeId::new("fanout").unwrap();
+        nodes.insert(
+            root.clone(),
+            Node {
+                id: root.clone(),
+                source: None,
+                operation: Operation::ParallelAll { children },
+            },
+        );
+
+        let bounds =
+            evaluate_manual_unrestricted(root, nodes, dependencies, Limits::default()).unwrap();
+        assert!(bounds.deadline_miss.lower <= 0.005);
+        assert!(bounds.deadline_miss.upper >= 0.10);
+        assert!((bounds.deadline_miss.lower - 0.005).abs() < 1e-12);
+        assert!((bounds.deadline_miss.upper - 0.10).abs() < 1e-12);
+    }
+
+    #[test]
+    fn unrestricted_joint_lp_tightens_small_sequential_sum_bounds() {
+        use tailcheck_ir::{Node, Operation};
+        let first = NodeId::new("first").unwrap();
+        let second = NodeId::new("second").unwrap();
+        let first_contract = tailcheck_ir::DependencyId::new("first_dep").unwrap();
+        let second_contract = tailcheck_ir::DependencyId::new("second_dep").unwrap();
+        let root = NodeId::new("sequence").unwrap();
+        let nodes = BTreeMap::from([
+            (
+                first.clone(),
+                Node {
+                    id: first.clone(),
+                    source: None,
+                    operation: Operation::Call {
+                        contract: first_contract.clone(),
+                    },
+                },
+            ),
+            (
+                second.clone(),
+                Node {
+                    id: second.clone(),
+                    source: None,
+                    operation: Operation::Call {
+                        contract: second_contract.clone(),
+                    },
+                },
+            ),
+            (
+                root.clone(),
+                Node {
+                    id: root.clone(),
+                    source: None,
+                    operation: Operation::Sequential {
+                        children: vec![first, second],
+                    },
+                },
+            ),
+        ]);
+        let outcomes = vec![(1, 0.6, Outcome::Success), (6, 0.4, Outcome::Success)];
+        let dependencies = BTreeMap::from([
+            (
+                first_contract,
+                synthetic_contract("first_dep", outcomes.clone()),
+            ),
+            (second_contract, synthetic_contract("second_dep", outcomes)),
+        ]);
+        let bounds =
+            evaluate_manual_unrestricted(root, nodes, dependencies, Limits::default()).unwrap();
+        assert!(bounds.deadline_miss.lower <= 0.0);
+        assert!(bounds.deadline_miss.upper >= 0.4);
+        assert!(bounds.deadline_miss.upper < 0.41);
+        assert!(bounds.latency_miss.upper < 0.41);
+    }
+
+    #[test]
+    fn unrestricted_joint_lp_matches_independent_two_event_frechet_oracle() {
+        // For two Bernoulli events with marginals p and q, the exact feasible
+        // intersection is [max(0,p+q-1), min(p,q)] and union is
+        // [max(p,q), min(1,p+q)]. These formulas are independent of the LP.
+        let probabilities = [0.0, 0.25, 0.5, 0.75, 1.0];
+        for p in probabilities {
+            for q in probabilities {
+                let bernoulli = |low_ms, high_ms, probability| {
+                    Pmf::new(vec![
+                        Mass {
+                            duration_ms: low_ms,
+                            outcome: Outcome::Success,
+                            probability: 1.0 - probability,
+                        },
+                        Mass {
+                            duration_ms: high_ms,
+                            outcome: Outcome::Success,
+                            probability,
+                        },
+                    ])
+                    .unwrap()
+                };
+                let pmfs = [bernoulli(1, 6, p), bernoulli(2, 7, q)];
+                let intersection = joint_event_bounds(
+                    &pmfs,
+                    |state| state.iter().all(|mass| mass.duration_ms > 5),
+                    Limits::default(),
+                )
+                .unwrap();
+                let intersection_exact = (p + q - 1.0).max(0.0);
+                let intersection_upper = p.min(q);
+                assert!(intersection.lower <= intersection_exact + 1e-12);
+                assert!(intersection.lower >= intersection_exact - 1e-12);
+                assert!(intersection.upper >= intersection_upper - 1e-12);
+                assert!(intersection.upper <= intersection_upper + 1e-12);
+
+                let union = joint_event_bounds(
+                    &pmfs,
+                    |state| state.iter().any(|mass| mass.duration_ms > 5),
+                    Limits::default(),
+                )
+                .unwrap();
+                let union_lower = p.max(q);
+                let union_exact_upper = (p + q).min(1.0);
+                assert!(union.lower <= union_lower + 1e-12);
+                assert!(union.lower >= union_lower - 1e-12);
+                assert!(union.upper >= union_exact_upper - 1e-12);
+                assert!(union.upper <= union_exact_upper + 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn unrestricted_sequence_sum_uses_wide_integer_accumulation() {
+        let first = pmf(vec![Mass {
+            duration_ms: u64::MAX,
+            outcome: Outcome::Success,
+            probability: 1.0,
+        }]);
+        let second = pmf(vec![Mass {
+            duration_ms: 1,
+            outcome: Outcome::Success,
+            probability: 1.0,
+        }]);
+        let bounds = joint_event_bounds(
+            &[first, second],
+            |state| {
+                state
+                    .iter()
+                    .map(|mass| u128::from(mass.duration_ms))
+                    .sum::<u128>()
+                    > u128::from(u64::MAX)
+            },
+            Limits::default(),
+        )
+        .unwrap();
+        assert!(bounds.lower > 1.0 - 1e-12);
+        assert_eq!(bounds.upper, 1.0);
+    }
+
+    #[test]
+    fn resource_group_shared_slowdown_is_mixed_within_group() {
+        use tailcheck_contracts::SlowdownState;
+        use tailcheck_ir::{Node, Operation};
+        let first = NodeId::new("group_call_a").unwrap();
+        let second = NodeId::new("group_call_b").unwrap();
+        let first_contract = tailcheck_ir::DependencyId::new("group_dep_a").unwrap();
+        let second_contract = tailcheck_ir::DependencyId::new("group_dep_b").unwrap();
+        let root = NodeId::new("group_fanout").unwrap();
+        let nodes = BTreeMap::from([
+            (
+                first.clone(),
+                Node {
+                    id: first.clone(),
+                    source: None,
+                    operation: Operation::Call {
+                        contract: first_contract.clone(),
+                    },
+                },
+            ),
+            (
+                second.clone(),
+                Node {
+                    id: second.clone(),
+                    source: None,
+                    operation: Operation::Call {
+                        contract: second_contract.clone(),
+                    },
+                },
+            ),
+            (
+                root.clone(),
+                Node {
+                    id: root.clone(),
+                    source: None,
+                    operation: Operation::ParallelAll {
+                        children: vec![first, second],
+                    },
+                },
+            ),
+        ]);
+        let states = vec![
+            SlowdownState {
+                id: "normal".into(),
+                probability_min: 0.98,
+                probability_max: 0.98,
+            },
+            SlowdownState {
+                id: "slowdown".into(),
+                probability_min: 0.02,
+                probability_max: 0.02,
+            },
+        ];
+        let conditional_outcomes = BTreeMap::from([
+            (
+                "normal".into(),
+                vec![tailcheck_contracts::OutcomePoint(1, 1.0, Outcome::Success)],
+            ),
+            (
+                "slowdown".into(),
+                vec![tailcheck_contracts::OutcomePoint(20, 1.0, Outcome::Success)],
+            ),
+        ]);
+        let mut contract_a = synthetic_contract(
+            "group_dep_a",
+            vec![(1, 0.98, Outcome::Success), (20, 0.02, Outcome::Success)],
+        );
+        contract_a.slowdown_states = Some(states.clone());
+        contract_a.conditional_independence = true;
+        contract_a.conditional_outcomes = conditional_outcomes.clone();
+        let mut contract_b = synthetic_contract(
+            "group_dep_b",
+            vec![(1, 0.98, Outcome::Success), (20, 0.02, Outcome::Success)],
+        );
+        contract_b.slowdown_states = Some(states);
+        contract_b.conditional_independence = true;
+        contract_b.conditional_outcomes = conditional_outcomes;
+        let endpoint_id = EndpointId::new("group_endpoint").unwrap();
+        let workload = tailcheck_ir::WorkloadId::new("unrestricted_workload").unwrap();
+        let contracts = ContractSet {
+            workloads: BTreeMap::new(),
+            resource_groups: BTreeMap::new(),
+            dependencies: BTreeMap::from([
+                (first_contract, contract_a),
+                (second_contract, contract_b),
+            ]),
+            endpoints: BTreeMap::new(),
+        };
+        let graph = ExecutionGraph {
+            roots: BTreeMap::from([(endpoint_id.clone(), root)]),
+            nodes,
+            conditions: BTreeMap::new(),
+            edges: vec![],
+            dependency_uses: vec![],
+        };
+        let bounds = evaluate_resource_group_parallel_calls(
+            &endpoint_id,
+            &EndpointSlo {
+                workload,
+                deadline_ms: 10,
+                max_miss_probability: 0.05,
+            },
+            &graph,
+            &contracts,
+            Limits::default(),
+        )
+        .unwrap();
+        assert!(bounds.deadline_miss.lower <= 0.02);
+        assert!(bounds.deadline_miss.upper >= 0.02);
+        assert!(bounds.deadline_miss.upper < 0.021);
+    }
+
+    #[test]
+    fn unrestricted_sequential_headline_is_definitely_over_budget() {
+        use tailcheck_ir::{Node, Operation};
+        let product = synthetic_contract(
+            "product",
+            vec![(4, 0.995, Outcome::Success), (11, 0.005, Outcome::Success)],
+        );
+        let risk = synthetic_contract(
+            "risk",
+            vec![(3, 0.98, Outcome::Success), (11, 0.02, Outcome::Success)],
+        );
+        let product_call = NodeId::new("product_call").unwrap();
+        let risk_call = NodeId::new("risk_call").unwrap();
+        let root = NodeId::new("checkout").unwrap();
+        let bounds = evaluate_manual_unrestricted(
+            root.clone(),
+            BTreeMap::from([
+                (
+                    root.clone(),
+                    Node {
+                        id: root,
+                        source: None,
+                        operation: Operation::Sequential {
+                            children: vec![product_call.clone(), risk_call.clone()],
+                        },
+                    },
+                ),
+                (
+                    product_call.clone(),
+                    Node {
+                        id: product_call,
+                        source: None,
+                        operation: Operation::Call {
+                            contract: product.id.clone(),
+                        },
+                    },
+                ),
+                (
+                    risk_call.clone(),
+                    Node {
+                        id: risk_call,
+                        source: None,
+                        operation: Operation::Call {
+                            contract: risk.id.clone(),
+                        },
+                    },
+                ),
+            ]),
+            BTreeMap::from([(product.id.clone(), product), (risk.id.clone(), risk)]),
+            Limits::default(),
+        )
+        .unwrap();
+        assert!(bounds.deadline_miss.lower > 0.01);
+        assert!(bounds.deadline_miss.lower <= 0.02);
+        assert!(bounds.deadline_miss.upper >= 0.025);
+        assert!((bounds.deadline_miss.upper - 0.025).abs() < 1e-12);
+    }
+
+    #[test]
+    fn unrestricted_sequence_does_not_count_skipped_slow_call_as_latency_lower_bound() {
+        use tailcheck_ir::{Node, Operation};
+        let first = synthetic_contract("first", vec![(1, 1.0, Outcome::TerminalError)]);
+        let second = synthetic_contract("second", vec![(11, 1.0, Outcome::Success)]);
+        let first_call = NodeId::new("first_call").unwrap();
+        let second_call = NodeId::new("second_call").unwrap();
+        let root = NodeId::new("sequence_with_early_error").unwrap();
+        let bounds = evaluate_manual_unrestricted(
+            root.clone(),
+            BTreeMap::from([
+                (
+                    root.clone(),
+                    Node {
+                        id: root,
+                        source: None,
+                        operation: Operation::Sequential {
+                            children: vec![first_call.clone(), second_call.clone()],
+                        },
+                    },
+                ),
+                (
+                    first_call.clone(),
+                    Node {
+                        id: first_call,
+                        source: None,
+                        operation: Operation::Call {
+                            contract: first.id.clone(),
+                        },
+                    },
+                ),
+                (
+                    second_call.clone(),
+                    Node {
+                        id: second_call,
+                        source: None,
+                        operation: Operation::Call {
+                            contract: second.id.clone(),
+                        },
+                    },
+                ),
+            ]),
+            BTreeMap::from([(first.id.clone(), first), (second.id.clone(), second)]),
+            Limits::default(),
+        )
+        .unwrap();
+        assert!(bounds.deadline_miss.lower > 0.999_999_999);
+        assert_eq!(bounds.deadline_miss.upper, 1.0);
+        assert!(bounds.unsuccessful.lower > 0.999_999_999);
+        assert_eq!(bounds.unsuccessful.upper, 1.0);
+        assert_eq!(bounds.latency_miss.lower, 0.0);
+        assert!(bounds.latency_miss.upper < 1e-12);
+    }
+
+    #[test]
+    fn unrestricted_nested_sum_is_explicitly_unsupported() {
+        use tailcheck_ir::{Node, Operation};
+        let root = NodeId::new("sequence").unwrap();
+        let nested = NodeId::new("nested_sequence").unwrap();
+        let call = NodeId::new("call").unwrap();
+        let contract = synthetic_contract(
+            "dep",
+            vec![(1, 0.995, Outcome::Success), (11, 0.005, Outcome::Success)],
+        );
+        let result = evaluate_manual_unrestricted(
+            root.clone(),
+            BTreeMap::from([
+                (
+                    root.clone(),
+                    Node {
+                        id: root,
+                        source: None,
+                        operation: Operation::Sequential {
+                            children: vec![nested.clone()],
+                        },
+                    },
+                ),
+                (
+                    nested.clone(),
+                    Node {
+                        id: nested,
+                        source: None,
+                        operation: Operation::Sequential {
+                            children: vec![call.clone()],
+                        },
+                    },
+                ),
+                (
+                    call.clone(),
+                    Node {
+                        id: call,
+                        source: None,
+                        operation: Operation::Call {
+                            contract: contract.id.clone(),
+                        },
+                    },
+                ),
+            ]),
+            BTreeMap::from([(contract.id.clone(), contract)]),
+            Limits::default(),
+        );
+        assert!(matches!(result, Err(AnalysisError::Unsupported(_))));
+    }
+
+    #[test]
+    fn frechet_union_bounds_contain_exhaustive_small_joint_distributions() {
+        // Enumerate every non-empty support over three Bernoulli event bits,
+        // assigning equal mass to each supported atom.
+        for support in 1u16..(1u16 << 8) {
+            let atom_count = support.count_ones() as f64;
+            let mut marginals = [0u32; 3];
+            let mut union_count = 0u32;
+            for atom in 0u8..8 {
+                if support & (1u16 << atom) == 0 {
+                    continue;
+                }
+                for (event, count) in marginals.iter_mut().enumerate() {
+                    if atom & (1 << event) != 0 {
+                        *count += 1;
+                    }
+                }
+                if atom != 0 {
+                    union_count += 1;
+                }
+            }
+            let events = marginals.map(|count| {
+                let p = f64::from(count) / atom_count;
+                ProbabilityBounds { lower: p, upper: p }
+            });
+            let bounds = frechet_union_bounds(&events).unwrap();
+            let actual_union = f64::from(union_count) / atom_count;
+            assert!(bounds.lower <= actual_union, "support mask {support}");
+            assert!(actual_union <= bounds.upper, "support mask {support}");
+        }
+    }
+
+    #[test]
     fn support_and_intermediate_limits_accept_exact_budget_and_reject_overflow() {
         let left = pmf(vec![
             Mass {
@@ -1224,6 +2564,7 @@ mod tests {
             max_intermediate: 2,
             max_operations: 10,
             max_work: 2,
+            max_joint_states: 100,
         };
         assert!(
             left.compose(
@@ -1536,7 +2877,8 @@ mod tests {
                     max_support: 0,
                     max_intermediate: 10,
                     max_operations: 10,
-                    max_work: 4
+                    max_work: 4,
+                    max_joint_states: 100,
                 }
             ),
             Err(AnalysisError::SupportLimit { .. })
@@ -2145,6 +3487,11 @@ mod tests {
             },
             load_assumptions: None,
             resource_group: group.clone(),
+            additional_resource_groups: Vec::new(),
+            additional_slowdown_states: BTreeMap::new(),
+            slowdown_states: None,
+            conditional_independence: false,
+            conditional_outcomes: BTreeMap::new(),
             provenance: tailcheck_contracts::Provenance::Synthetic {
                 source: "fixture".into(),
             },
@@ -2262,6 +3609,11 @@ mod tests {
             },
             load_assumptions: None,
             resource_group: group.clone(),
+            additional_resource_groups: Vec::new(),
+            additional_slowdown_states: BTreeMap::new(),
+            slowdown_states: None,
+            conditional_independence: false,
+            conditional_outcomes: BTreeMap::new(),
             provenance: tailcheck_contracts::Provenance::Synthetic {
                 source: "test".into(),
             },
@@ -2627,6 +3979,11 @@ mod tests {
             },
             load_assumptions: None,
             resource_group: group.clone(),
+            additional_resource_groups: Vec::new(),
+            additional_slowdown_states: BTreeMap::new(),
+            slowdown_states: None,
+            conditional_independence: false,
+            conditional_outcomes: BTreeMap::new(),
             provenance: tailcheck_contracts::Provenance::Synthetic {
                 source: "oracle-fixture".into(),
             },

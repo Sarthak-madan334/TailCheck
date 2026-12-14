@@ -30,4 +30,8 @@ M2 composes finite outcome PMFs under explicit independence, including sequence,
 
 ## M2 status on the probability-composition branch
 
-M2 provides finite outcome-PMF composition, explicit independent-execution analysis, outward-rounded probability bounds, endpoint verdicts, CLI output, resource caps, and focused oracle tests. M3 dependence tiers and LP solving remain later milestones. Unsupported joint behaviors remain explicit. Release readiness follows the branch CI results and review.
+M2 provides finite outcome-PMF composition, explicit independent-execution analysis, outward-rounded probability bounds, endpoint verdicts, CLI output, resource caps, and focused oracle tests. M3 adds shared slowdown-state and unrestricted direct-call tiers with LP and conservative fallbacks. Unsupported joint behaviors remain explicit. Release readiness follows independent validation and review.
+
+## M3 status
+
+Implemented for the documented supported shapes. The analyzer has a shared slowdown-state tier for direct-call root `parallel_all`, with explicit conditional independence, state probability ranges, marginal compatibility validation, multi-group dependency factors, and conservative bounds where cross-group relationships are unknown. Small finite unrestricted direct-call models use dual-checked joint LP bounds; oversized joint supports fall back to conservative Fréchet/union bounds. Nested dependent operation graphs remain unsupported and are explicit diagnostics. M3 is ready to hand off to M4 with these limitations documented.

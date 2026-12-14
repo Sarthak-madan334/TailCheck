@@ -4,8 +4,8 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use tailcheck_contracts::{
     ContractSet, DependencyContract, DeploymentContext, EndpointSlo, LoadAssumptions, LoadRange,
-    LoadUnit, MeasurementMetadata, OutcomePoint, Provenance, Workload, WorkloadProfile,
-    has_normalized_probability_mass, validate_contracts,
+    LoadUnit, MeasurementMetadata, OutcomePoint, Provenance, SlowdownState, Workload,
+    WorkloadProfile, has_normalized_probability_mass, validate_contracts,
 };
 use tailcheck_ir::{
     CancelPolicy, CountPoint, CountSpec, DependencyId, DependencyUse, Diagnostic, EdgeKind,
@@ -192,10 +192,24 @@ fn lower(raw: RawProject, limits: Limits) -> Result<ValidatedProject, Vec<Diagno
         }
     }
     let mut groups = BTreeMap::new();
+    let mut group_slowdown_states = BTreeMap::new();
+    let mut group_conditional_independence = BTreeMap::new();
     for (key, group) in raw.resource_groups {
         match ResourceGroupId::new(key.clone()) {
             Ok(id) => {
                 groups.insert(id, group.name);
+                group_conditional_independence.insert(key.clone(), group.conditional_independence);
+                let states = group.states.map(|states| {
+                    states
+                        .into_iter()
+                        .map(|state| SlowdownState {
+                            id: state.id,
+                            probability_min: state.probability_min,
+                            probability_max: state.probability_max,
+                        })
+                        .collect::<Vec<_>>()
+                });
+                group_slowdown_states.insert(key, states);
             }
             Err(e) => errors.push(diag(
                 "TCDSL_ID",
@@ -239,6 +253,26 @@ fn lower(raw: RawProject, limits: Limits) -> Result<ValidatedProject, Vec<Diagno
                 continue;
             }
         };
+        let mut additional_resource_groups = Vec::new();
+        for group_name in d.additional_resource_groups.iter().flatten() {
+            match ResourceGroupId::new(group_name.clone()) {
+                Ok(additional) if additional != group => {
+                    additional_resource_groups.push(additional);
+                }
+                Ok(_) => errors.push(diag(
+                    "TCDSL_SCHEMA",
+                    format!("dependencies.{key}.additional_resource_groups"),
+                    "the primary resource_group must not be repeated",
+                )),
+                Err(error) => errors.push(diag(
+                    "TCDSL_ID",
+                    format!("dependencies.{key}.additional_resource_groups"),
+                    error.to_string(),
+                )),
+            }
+        }
+        additional_resource_groups.sort();
+        additional_resource_groups.dedup();
         let Some(provenance) = lower_provenance(
             d.provenance,
             &format!("dependencies.{key}.provenance"),
@@ -282,6 +316,28 @@ fn lower(raw: RawProject, limits: Limits) -> Result<ValidatedProject, Vec<Diagno
                 "schema version 2 requires a versioned load contract",
             ));
         }
+        let slowdown_states = group_slowdown_states
+            .get(d.resource_group.as_str())
+            .cloned()
+            .flatten();
+        let additional_slowdown_states = additional_resource_groups
+            .iter()
+            .filter_map(|group| {
+                group_slowdown_states
+                    .get(group.as_str())
+                    .cloned()
+                    .flatten()
+                    .map(|states| (group.clone(), states))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let conditional_independence = std::iter::once(&d.resource_group)
+            .chain(d.additional_resource_groups.iter().flatten())
+            .all(|group| {
+                group_conditional_independence
+                    .get(group.as_str())
+                    .copied()
+                    .unwrap_or(false)
+            });
         dependencies.insert(
             id.clone(),
             DependencyContract {
@@ -294,6 +350,23 @@ fn lower(raw: RawProject, limits: Limits) -> Result<ValidatedProject, Vec<Diagno
                 },
                 load_assumptions,
                 resource_group: group,
+                additional_resource_groups,
+                slowdown_states,
+                additional_slowdown_states,
+                conditional_independence,
+                conditional_outcomes: d
+                    .conditional_outcomes
+                    .into_iter()
+                    .map(|(state, outcomes)| {
+                        (
+                            state,
+                            outcomes
+                                .into_iter()
+                                .map(|(ms, p, outcome)| OutcomePoint(ms, p, outcome))
+                                .collect(),
+                        )
+                    })
+                    .collect(),
                 provenance,
                 measurement: MeasurementMetadata {
                     window: d.measurement.window,
@@ -1178,6 +1251,17 @@ struct RawDeploymentContext {
 #[serde(deny_unknown_fields)]
 struct RawResourceGroup {
     name: String,
+    #[serde(default)]
+    conditional_independence: bool,
+    #[serde(default)]
+    states: Option<Vec<RawSlowdownState>>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSlowdownState {
+    id: String,
+    probability_min: f64,
+    probability_max: f64,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1217,11 +1301,15 @@ struct RawDependency {
     load_rps: f64,
     load_range: RawRange,
     resource_group: String,
+    #[serde(default)]
+    additional_resource_groups: Option<Vec<String>>,
     provenance: RawProvenance,
     #[serde(default)]
     load_assumptions: Option<RawLoadAssumptions>,
     measurement: RawMeasurement,
     outcomes: Vec<(u64, f64, Outcome)>,
+    #[serde(default)]
+    conditional_outcomes: BTreeMap<String, Vec<(u64, f64, Outcome)>>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
