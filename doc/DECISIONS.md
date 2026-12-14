@@ -42,3 +42,15 @@ For each future decision, record the problem, options considered, selected optio
 | [`Swatinem/rust-cache`](https://github.com/Swatinem/rust-cache/releases/tag/v2.9.3) | `v2.9.3` | `d1527c8f67ef9af357290475d4af4b0fab8f12e0` |
 
 **Consequences:** Action implementation code stays fixed until a reviewed workflow change updates the SHA. The Rust toolchain action's `stable` input remains a moving compiler channel; pinning the action SHA does not pin the Rust compiler itself. This decision addresses workflow supply-chain drift, not fully reproducible compiler builds.
+
+## Decision: Start unrestricted dependence with event bounds
+
+**Problem:** A full joint-distribution solver would add numerical and resource-exhaustion risks before the solver certificates and variable limits are specified.
+
+**Options considered:** Add a solver immediately; or first expose analytical event bounds for graph shapes where the endpoint miss is exactly a union of marginal events.
+
+**Decision:** Implement outward-rounded Fréchet/union bounds for a root parallel-all of direct calls. Return an explicit unsupported error for other unrestricted shapes. Do not infer independence from resource-group IDs or use an unverified solver result for a definitive verdict.
+
+**Evidence:** An independent exhaustive test enumerates all non-empty uniform supports for three Bernoulli event bits; the 20-call fixture yields bounds containing `[0.005, 0.10]`. The headline sequential fixture remains unsupported in unrestricted mode.
+
+**Consequences:** This analytical subset is sound and dependency-free, but M3 remains incomplete. Future joint optimization needs validated primal/dual certificates or an equally justified conservative method and strict size caps before it can issue narrow verdicts.

@@ -25,9 +25,9 @@ For events with marginal probabilities `p_i`, the union probability is at least 
 
 Preserve shared branch conditions and group identity through IR lowering. Do not independently combine calls merely because they have different names. Solver limits, numerical error, and missing constraints must lead to an inconclusive outcome. M1 stores some structural metadata but implements none of these probability bounds.
 
-## M2 boundary
+## M2 and current M3 implementation boundary
 
-M2 supports only explicitly asserted independent execution. The user-facing flag is an assumption and must be included in every result. If absent, multi-node analysis is inconclusive. Resource-group identifiers do not imply conditional independence. Resource-group and unrestricted bounds remain M3 work.
+M2 supports explicitly asserted independent execution. The user-facing flag is an assumption and must be included in every result. The current M3 slice additionally supports unrestricted event bounds for a root sequence or parallel-all of direct calls, selected with `--dependence-tier unrestricted`. Parallel-all uses `[max(l_i), min(1, sum(u_i))]`; a sequence uses strong per-call events for a lower bound and `floor(deadline/n)` threshold events for an upper bound. Other unrestricted graph shapes remain unsupported. Resource-group identifiers still do not imply conditional independence, and a latent shared-slowdown model is not implemented.
 
 
 ## M2 dependency assumption

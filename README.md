@@ -2,9 +2,9 @@
 
 **Catch modeled latency regressions before they reach production.**
 
-TailCheck is a local Rust tool for validating load-scoped performance contracts and composing supported operation graphs. The M2 branch adds outcome-aware finite-distribution analysis, but does not yet compare Git revisions or provide certified SLO verdicts.
+TailCheck is a local Rust tool for validating load-scoped performance contracts and analyzing supported operation graphs. It provides conditional SLO verdicts for explicitly independent execution and an unrestricted-dependence bound for a root parallel-all made only of direct calls.
 
-**Status:** M1 validation and M2 finite outcome composition are implemented on `m2-probability-composition`. M2 emits conditional outward-rounded probability bounds and PASS/FAIL only when the bound clears the declared budget. Results require the stated independence and load assumptions; unsupported cases remain explicit.
+**Status:** M1 validation and M2 finite outcome composition are implemented. M3 is in progress: a root direct-call sequence or parallel fan-out can use conservative event-level Fréchet/union bounds; nested unrestricted analysis and resource-group slowdown modeling are not implemented. Results are conditional on the supplied contract evidence and declared analysis tier.
 
 ## Why
 
@@ -21,7 +21,7 @@ The example in [demo](doc/DEMO.md) illustrates a proposed conditional risk calcu
 - Git diff, blast radius, JSON and CI exit codes.
 - Later: restricted Python/replay (M5), telemetry/queue estimates (M6), repair evaluation (M7).
 
-The CLI currently implements `init`, `validate`, and the M2 `analyze` command on the M2 branch. Git diff remains planned.
+The CLI implements `init`, `validate`, and `analyze`. Select `--dependence-tier independent` only when independence is justified; use `--dependence-tier unrestricted` for a root sequence or `parallel_all` of direct calls. The legacy `--assume-independent` flag remains supported. Unsupported dependence shapes return an explicit diagnostic. Git diff remains planned.
 
 ## Architecture
 
@@ -35,10 +35,10 @@ flowchart LR
   Verify --> Report
 ~~~
 
-Rust/Cargo, serde/TOML, discrete PMFs and capped LP solver are candidates subject to review. M1-M4 are release target; independent validation starts M1-M3. See [roadmap](doc/ROADMAP.md) and [doc/INDEX.md](doc/INDEX.md).
+Rust/Cargo, serde/TOML, and discrete PMFs underpin the current implementation. No LP solver is integrated. M1-M4 are release target; independent validation starts M1-M3. See [roadmap](doc/ROADMAP.md) and [doc/INDEX.md](doc/INDEX.md).
 
 Results depend on supported behavior, valid distributions, matched load and dependence assumptions. Replay does not prove a percentile breach; M/G/1 mean wait is not p99. See [limitations](doc/LIMITATIONS.md). Related-work leads require primary-source verification; no first-of-kind claim is made. See [prior art](doc/PRIOR_ART.md) and [contributing](doc/CONTRIBUTING.md).
 
 ## Current implementation status
 
-The `m2-probability-composition` branch contains M1 structural validation and an initial M2 finite-PMF composition engine with an `analyze` command. The engine preserves outcomes, handles the documented supported subset, and uses explicit independence and configurable resource limits. The CLI currently returns the sound universal miss interval [0, 1] and `INCONCLUSIVE` because proof-grade outward-rounded arithmetic is not implemented. This branch does not provide a formal SLO pass/fail verdict. M3 dependence analysis, queueing, Git revision analysis, Python parsing, telemetry, replay, and repair remain later work. Check the branch CI before relying on build/test status
+The analyzer preserves outcomes and applies configurable resource limits. Independent analysis uses outward-rounded probability bounds. Unrestricted analysis currently supports a call or a root sequence/`parallel_all` whose children are direct calls, using conservative event-level Fréchet/union bounds. It does not yet implement resource-group latent states, tighter joint sequential-sum bounds, or a joint LP. Queueing, Git revision analysis, Python parsing, telemetry, replay, and repair remain later work. Check CI before relying on build/test status.
