@@ -25,6 +25,19 @@ The workspace declares Rust 1.85 as its minimum supported version in the root ma
 
 Update dependencies intentionally with `cargo update` or a targeted `cargo update -p <package>`, then review and commit the resulting `Cargo.lock` changes with the manifest changes. Run the locked verification commands above after updating. Do not regenerate or modify the lockfile as part of routine checks; CI uses `--locked` and will fail if dependency resolution would change it.
 
+### RustSec advisory checks
+
+Install the same pinned advisory scanner used by CI, then audit the committed lockfile:
+
+```sh
+cargo install cargo-audit --version 0.22.2 --locked
+cargo audit --file Cargo.lock
+```
+
+CI runs this check on every push and pull request. `--file Cargo.lock` makes the audited resolution explicit and prevents the audit command from generating a different lockfile. The check reports vulnerable direct and transitive crates with their advisory IDs and dependency paths. For a finding, inspect the path with `cargo tree -i <crate>@<version>`, update the dependency or its parent where possible, review the lockfile diff, and rerun the audit. Do not merge an unresolved vulnerability without an explicit maintainer decision.
+
+There are no advisory ignores configured. Prefer upgrading over an ignore. If an exception becomes necessary, record the exact RustSec ID, affected dependency path and feature, why it is not currently exploitable or cannot yet be fixed, an owner, and a review/expiry date alongside the ignore. Remove the exception as soon as the dependency is fixed or the review date arrives; never use broad wildcard ignores.
+
 ## Review checklist
 
 A review should check error paths, resource caps, deterministic output, path handling, probability validation, and whether evidence load matches the estimated offered load. For semantic changes, include small hand-checkable fixtures and explain the assumptions. Never describe an estimate as a proof or an M1 validation result as SLO compliance.
