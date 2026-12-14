@@ -23,4 +23,13 @@ Every performance case should have a known semantic answer or an independent ref
 
 ## Current evidence
 
-M1 has no published benchmark numbers. The benchmark document defines a future measurement plan and makes no performance claim.
+Run the repeatable CLI microbenchmark from the repository root with a release binary:
+
+```powershell
+cargo build --release --locked -p tailcheck-cli
+pwsh -File scripts/benchmark.ps1 -Executable target/release/tailcheck -Config examples/valid/single_dependency.toml -Runs 15 -Warmups 2
+```
+
+On Windows, pass `target/release/tailcheck.exe`. It checks that the JSON result is identical on every run, then reports median and p95 process wall time and the maximum sampled process working set. The 10 ms polling interval can miss short memory peaks; this is a comparative smoke benchmark, not a hard memory ceiling. Run on an otherwise idle machine and record OS, CPU, Rust version, commit, command, and output when publishing results. This one fixture does not justify a general speed or memory improvement claim; use the case matrix above for release-quality performance conclusions.
+
+The harness establishes a repeatable measurement path, but a representative multi-case baseline and comparative results are still required before making performance claims.

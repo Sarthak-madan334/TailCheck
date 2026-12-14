@@ -12,6 +12,9 @@ members = [
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
+license = "MIT"
+repository = "https://github.com/Sarthak-madan334/TailCheck"
+description = "Validate load-scoped performance contracts and analyze supported operation graphs"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }

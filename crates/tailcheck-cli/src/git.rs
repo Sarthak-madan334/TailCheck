@@ -318,12 +318,29 @@ mod tests {
 
     #[test]
     fn rejects_paths_that_escape_the_repository() {
-        assert!(validate_relative_path(Path::new("../secret.toml")).is_err());
-        assert!(validate_relative_path(Path::new("..\\secret.toml")).is_err());
-        assert!(validate_relative_path(Path::new("folder\\..\\secret.toml")).is_err());
-        assert!(validate_relative_path(Path::new(".")).is_err());
-        assert!(validate_relative_path(Path::new("/tmp/secret.toml")).is_err());
-        assert!(validate_relative_path(Path::new("C:\\secret.toml")).is_err());
+        for unsafe_path in [
+            "",
+            "../secret.toml",
+            "..\\secret.toml",
+            "folder/../secret.toml",
+            "folder\\..\\secret.toml",
+            ".",
+            "/tmp/secret.toml",
+            "\\\\server\\share\\secret.toml",
+            "C:\\secret.toml",
+            "folder/name:stream.toml",
+            "folder\0name.toml",
+        ] {
+            assert!(
+                validate_relative_path(Path::new(unsafe_path)).is_err(),
+                "accepted unsafe path: {unsafe_path:?}"
+            );
+        }
+        assert!(validate_relative_path(Path::new(&format!("{}.toml", "x".repeat(509)))).is_err());
+        assert_eq!(
+            validate_relative_path(Path::new("configs\\tailcheck.toml")).unwrap(),
+            "configs/tailcheck.toml"
+        );
         assert_eq!(
             validate_relative_path(Path::new("configs/tailcheck.toml")).unwrap(),
             "configs/tailcheck.toml"

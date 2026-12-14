@@ -26,6 +26,10 @@ The example in [demo](doc/DEMO.md) illustrates a proposed conditional risk calcu
 
 The CLI implements `init`, `validate`, `analyze`, and Git revision comparison. Select `--dependence-tier independent` only when independence is justified; use `--dependence-tier resource-group` for a root `parallel_all` whose dependencies declare shared slowdown states and conditional outcomes; use `--dependence-tier unrestricted` for a root sequence or `parallel_all` of direct calls. Small finite joint supports use a capped LP with checked dual bounds; larger supports use conservative Fréchet/union bounds. The legacy `--assume-independent` flag remains supported. Unsupported dependence shapes return an explicit diagnostic. Git comparison analyzes versioned configuration snapshots and never executes target-repository code.
 
+## Install
+
+TailCheck is distributed as a standalone binary on GitHub Releases. Release archives include the executable, this README, the MIT license text, and a SHA-256 checksum. Verify the checksum before installing a downloaded binary. The current release targets x64 Linux, x64 Windows, and the architecture provided by GitHub's `macos-latest` runner. On Linux or macOS, verify an archive with `shasum -a 256 -c <archive>.sha256`; on Windows, compare the listed digest with `(Get-FileHash <archive> -Algorithm SHA256).Hash`. For a source build, use Rust 1.85 or newer and run `cargo install --path crates/tailcheck-cli --locked` from a checkout.
+
 ## Architecture
 
 ~~~mermaid

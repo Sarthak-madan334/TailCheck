@@ -3,6 +3,8 @@
 Audit date: 2026-12-14
 Review branch: `audit/m4-pre-release-fixes`, based on `origin/main` at `c491769` (merged M4 PR #25).
 
+> This is the M1–M4 audit snapshot before the release-readiness follow-up. Packaging and license decisions were subsequently addressed in [V0.1.0_RELEASE_READINESS.md](V0.1.0_RELEASE_READINESS.md); consult the current [release checklist](RELEASE_CHECKLIST.md) for the live disposition.
+
 ## Executive summary
 
 **Verdict: NOT READY FOR RELEASE.** This follow-up fixed a cross-platform Git configuration path validation bypass, corrected outdated M4 claims in the README, and added Cargo version requirements to internal path dependencies. The full local Linux suite passes under WSL, including tests, docs, strict Clippy, release build, and the dependency advisory scan. A Cargo package dry run still fails because workspace crates are marked `publish = false` and a package depends on internal crates unavailable from crates.io. No license/distribution policy is documented, mathematical assurance is not exhaustive, and the repository has no reproducible benchmark implementation. Those are material pre-release issues; this report does not certify the release as ready.

@@ -10,7 +10,7 @@ Never execute source. Git fixed argv, sanitized environment, timeout/output cap.
 
 ## Acceptance and status
 
-Controls are requirements, not a complete security audit claim. The M3 review checked parser and analysis resource caps and ran `cargo audit` against the locked dependency graph; it did not assess future Git, Python, telemetry or repair surfaces. Establish private vulnerability reporting before release.
+Controls are requirements, not a complete security audit claim. The M3/M4 reviews checked parser and analysis resource caps, Git process boundaries and path validation, and ran `cargo audit` against the locked dependency graph. They do not assess future Python, telemetry or repair surfaces, and are not a formal proof of security. The repository-level [security policy](../SECURITY.md) describes private vulnerability reporting; confirm GitHub private reporting is enabled in repository settings before publishing.
 
 
 ## Input and process boundaries
