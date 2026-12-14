@@ -522,6 +522,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tailcheck-analysis",
+ "tailcheck-contracts",
  "tailcheck-dsl",
  "tailcheck-ir",
 ]

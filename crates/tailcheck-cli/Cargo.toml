@@ -16,6 +16,7 @@ serde_json.workspace = true
 tailcheck-dsl = { path = "../tailcheck-dsl" }
 tailcheck-ir = { path = "../tailcheck-ir" }
 tailcheck-analysis = { path = "../tailcheck-analysis" }
+tailcheck-contracts = { path = "../tailcheck-contracts" }
 
 [lints]
 workspace = true

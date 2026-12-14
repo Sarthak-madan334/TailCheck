@@ -32,6 +32,12 @@ contract="product"
         assert_eq!(p.graph.dependency_uses.len(), 1);
     }
     #[test]
+    fn rejects_mass_gap_that_old_absolute_epsilon_would_accept() {
+        let input = VALID.replace("0.005", "0.0049999995");
+        let errors = parse_str(&input).unwrap_err();
+        assert!(errors.iter().any(|error| error.code == "TCC015"));
+    }
+    #[test]
     fn sequence_order_multiplicity_and_round_trip_are_preserved() {
         let input = VALID
             .replace(

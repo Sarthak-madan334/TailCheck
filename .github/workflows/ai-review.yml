@@ -1,0 +1,72 @@
+name: AI Maintainer Review
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Pull request number
+        required: true
+        type: string
+      head_sha:
+        description: Reviewed commit SHA
+        required: true
+        type: string
+      event:
+        description: Review verdict
+        required: true
+        type: choice
+        options:
+          - COMMENT
+          - REQUEST_CHANGES
+      body:
+        description: AI review content
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Generate bot token
+        uses: actions/create-github-app-token@v3
+        id: app-token
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-pull-requests: write
+
+      - name: Submit PR review
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          HEAD_SHA: ${{ inputs.head_sha }}
+          REVIEW_EVENT: ${{ inputs.event }}
+          REVIEW_BODY: ${{ inputs.body }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]
+          [[ "$HEAD_SHA" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$REVIEW_EVENT" == "COMMENT" || "$REVIEW_EVENT" == "REQUEST_CHANGES" ]]
+
+          PR=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER")
+
+          echo "$PR" | jq -e \
+            --arg sha "$HEAD_SHA" \
+            '.state == "open" and .draft == false and .head.sha == $sha' \
+            > /dev/null
+
+          jq -n \
+            --arg event "$REVIEW_EVENT" \
+            --arg body "$REVIEW_BODY" \
+            --arg sha "$HEAD_SHA" \
+            '{event: $event, body: $body, commit_id: $sha}' |
+          gh api --method POST \
+            "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/reviews" \
+            --input - \
+            --jq '{state: .state, reviewer: .user.login}'

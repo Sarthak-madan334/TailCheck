@@ -43,3 +43,7 @@ cargo build --workspace --release --locked
 ```
 
 CI runs formatting, check, Clippy, tests, and documentation on Linux, Windows, and macOS. It also runs the locked release build on Linux. Update this section when the supported toolchain or CI commands change.
+
+## Updating GitHub Actions
+
+Reference third-party actions by full commit SHA, with a comment naming the reviewed upstream release or ref. To update a pin, choose the intended release or branch ref, verify it in the action's official repository, resolve that ref to its full commit SHA, and review the upstream change before editing the workflow. Keep `permissions` limited to what the workflow needs and disable checkout credential persistence unless a later step needs authenticated Git operations. Run the workflow checks after changing a pin. Do not replace a SHA with a mutable major-version or branch reference.

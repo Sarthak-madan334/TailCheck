@@ -2,7 +2,7 @@
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
-use tailcheck_contracts::{ContractSet, EndpointSlo};
+use tailcheck_contracts::{ContractSet, EndpointSlo, has_normalized_probability_mass};
 use tailcheck_ir::{
     CancelPolicy, CountSpec, EndpointId, ExecutionGraph, NodeId, Operation, Outcome, RepeatMode,
 };
@@ -129,6 +129,11 @@ impl Pmf {
             if !mass.probability.is_finite() || !(0.0..=1.0).contains(&mass.probability) {
                 return Err(AnalysisError::InvalidProbability);
             }
+        }
+        if !has_normalized_probability_mass(masses.iter().map(|mass| mass.probability)) {
+            return Err(AnalysisError::InvalidMass(
+                masses.iter().map(|mass| mass.probability).sum(),
+            ));
         }
         let mut merged = BTreeMap::<(u64, Outcome), ProbabilityBounds>::new();
         for mass in masses {
@@ -852,19 +857,14 @@ fn mix_pmfs(arms: Vec<(f64, Pmf)>, limits: Limits) -> Result<Pmf, AnalysisError>
     if arms.is_empty() {
         return Err(AnalysisError::Empty);
     }
-    let mut total = ProbabilityBounds {
-        lower: 0.0,
-        upper: 0.0,
-    };
     let mut diagnostic_total = 0.0;
     for (weight, _) in &arms {
         if !weight.is_finite() || !(0.0..=1.0).contains(weight) {
             return Err(AnalysisError::InvalidProbability);
         }
-        total = add_bounds(total, input_bounds(*weight));
         diagnostic_total += *weight;
     }
-    if total.lower > 1.0 || total.upper < 1.0 {
+    if !has_normalized_probability_mass(arms.iter().map(|(weight, _)| *weight)) {
         return Err(AnalysisError::InvalidMass(diagnostic_total));
     }
     let mut merged = BTreeMap::new();
@@ -944,8 +944,175 @@ fn next_down(x: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    type ExactDistribution = BTreeMap<(u64, Outcome), f64>;
+
     fn pmf(masses: Vec<Mass>) -> Pmf {
         Pmf::new(masses).unwrap()
+    }
+
+    // Small reference model: enumerate raw atoms and aggregate exact f64 fixture weights.
+    // It deliberately does not call Pmf constructors, composition, mixing, or retry helpers.
+    fn oracle_add(distribution: &mut ExactDistribution, key: (u64, Outcome), p: f64) {
+        *distribution.entry(key).or_insert(0.0) += p;
+    }
+
+    fn oracle_atoms(masses: &[Mass]) -> ExactDistribution {
+        let mut result = ExactDistribution::new();
+        for mass in masses {
+            oracle_add(
+                &mut result,
+                (mass.duration_ms, mass.outcome),
+                mass.probability,
+            );
+        }
+        result
+    }
+
+    fn oracle_outcome(a: Outcome, b: Outcome) -> Outcome {
+        use Outcome::*;
+        match (a, b) {
+            (TerminalError, _) | (_, TerminalError) => TerminalError,
+            (Timeout, _) | (_, Timeout) => Timeout,
+            (Cancelled, _) | (_, Cancelled) => Cancelled,
+            (RetryableError, _) | (_, RetryableError) => RetryableError,
+            _ => Success,
+        }
+    }
+
+    fn oracle_compose(
+        left: &ExactDistribution,
+        right: &ExactDistribution,
+        mode: Completion,
+    ) -> ExactDistribution {
+        let mut result = ExactDistribution::new();
+        for (&(left_ms, left_outcome), &left_p) in left {
+            if mode == Completion::Sequential && left_outcome != Outcome::Success {
+                oracle_add(&mut result, (left_ms, left_outcome), left_p);
+                continue;
+            }
+            for (&(right_ms, right_outcome), &right_p) in right {
+                let duration = match mode {
+                    Completion::Sequential => left_ms + right_ms,
+                    Completion::ParallelAll => left_ms.max(right_ms),
+                };
+                oracle_add(
+                    &mut result,
+                    (duration, oracle_outcome(left_outcome, right_outcome)),
+                    left_p * right_p,
+                );
+            }
+        }
+        result
+    }
+
+    fn oracle_mix(arms: &[(f64, ExactDistribution)]) -> ExactDistribution {
+        let mut result = ExactDistribution::new();
+        for (weight, distribution) in arms {
+            for (&key, &probability) in distribution {
+                oracle_add(&mut result, key, weight * probability);
+            }
+        }
+        result
+    }
+
+    fn oracle_repeat(child: &ExactDistribution, count: u32, mode: Completion) -> ExactDistribution {
+        let mut current = BTreeMap::from([((0, Outcome::Success), 1.0)]);
+        for _ in 0..count {
+            current = oracle_compose(&current, child, mode);
+        }
+        current
+    }
+
+    fn oracle_retry(
+        body: &ExactDistribution,
+        max_attempts: u32,
+        backoff: u64,
+        deadline: Option<u64>,
+    ) -> ExactDistribution {
+        let mut states = vec![(0u64, Outcome::Success, 1.0, true)];
+        for attempt in 0..max_attempts {
+            let mut next = BTreeMap::<(u64, Outcome, bool), f64>::new();
+            for (duration, outcome, probability, active) in states {
+                if !active {
+                    *next.entry((duration, outcome, false)).or_insert(0.0) += probability;
+                    continue;
+                }
+                let pause = if attempt == 0 { 0 } else { backoff };
+                for (&(body_ms, body_outcome), &body_p) in body {
+                    let elapsed = duration + pause + body_ms;
+                    let (duration, outcome) = if deadline.is_some_and(|limit| elapsed > limit) {
+                        (deadline.unwrap(), Outcome::Timeout)
+                    } else {
+                        (elapsed, body_outcome)
+                    };
+                    let retry = attempt + 1 < max_attempts && outcome == Outcome::RetryableError;
+                    *next.entry((duration, outcome, retry)).or_insert(0.0) += probability * body_p;
+                }
+            }
+            states = next
+                .into_iter()
+                .map(|((duration, outcome, active), p)| (duration, outcome, p, active))
+                .collect();
+        }
+        let mut result = ExactDistribution::new();
+        for (duration, outcome, probability, _) in states {
+            oracle_add(&mut result, (duration, outcome), probability);
+        }
+        result
+    }
+
+    fn oracle_timeout(body: &ExactDistribution, deadline: u64) -> ExactDistribution {
+        let mut result = ExactDistribution::new();
+        for (&(duration, outcome), &probability) in body {
+            let key = if duration > deadline {
+                (deadline, Outcome::Timeout)
+            } else {
+                (duration, outcome)
+            };
+            oracle_add(&mut result, key, probability);
+        }
+        result
+    }
+
+    fn oracle_hedge(
+        primary: &ExactDistribution,
+        backup: &ExactDistribution,
+        delay: u64,
+    ) -> ExactDistribution {
+        let mut result = ExactDistribution::new();
+        for (&(primary_ms, primary_outcome), &primary_p) in primary {
+            for (&(backup_ms, backup_outcome), &backup_p) in backup {
+                let backup_end = delay + backup_ms;
+                let (duration, outcome) = match (
+                    primary_outcome == Outcome::Success,
+                    backup_outcome == Outcome::Success,
+                ) {
+                    (true, true) => (primary_ms.min(backup_end), Outcome::Success),
+                    (true, false) => (primary_ms, Outcome::Success),
+                    (false, true) => (backup_end, Outcome::Success),
+                    (false, false) => (
+                        primary_ms.max(backup_end),
+                        oracle_outcome(primary_outcome, backup_outcome),
+                    ),
+                };
+                oracle_add(&mut result, (duration, outcome), primary_p * backup_p);
+            }
+        }
+        result
+    }
+
+    fn assert_oracle_encloses(actual: &Pmf, expected: &ExactDistribution) {
+        assert_eq!(actual.masses.len(), expected.len());
+        for (mass, bounds) in actual.masses.iter().zip(&actual.probability_bounds) {
+            let key = (mass.duration_ms, mass.outcome);
+            let exact = expected
+                .get(&key)
+                .unwrap_or_else(|| panic!("unexpected atom {key:?}"));
+            assert!(
+                bounds.lower <= *exact && *exact <= bounds.upper,
+                "{key:?}: {bounds:?} does not enclose {exact}"
+            );
+        }
     }
     #[test]
     fn terminal_and_cancelled_outcomes_cannot_trigger_retries() {
@@ -1107,6 +1274,86 @@ mod tests {
             ),
             Err(AnalysisError::SupportLimit { .. })
         ));
+    }
+    #[test]
+    fn input_mass_validation_matches_contract_validation() {
+        for probabilities in [
+            vec![0.1, 0.2, 0.7],
+            vec![0.0, 0.4, 0.6],
+            vec![0.4, 0.599_999_999_5],
+        ] {
+            let masses = probabilities
+                .iter()
+                .enumerate()
+                .map(|(index, probability)| Mass {
+                    duration_ms: index as u64,
+                    outcome: Outcome::Success,
+                    probability: *probability,
+                })
+                .collect();
+            assert_eq!(
+                Pmf::new(masses).is_ok(),
+                tailcheck_contracts::has_normalized_probability_mass(probabilities.iter().copied())
+            );
+        }
+    }
+    #[test]
+    fn zero_mass_is_omitted_but_positive_small_mass_and_aggregation_are_preserved() {
+        let distribution = Pmf::new(vec![
+            Mass {
+                duration_ms: 1,
+                outcome: Outcome::Success,
+                probability: 0.0,
+            },
+            Mass {
+                duration_ms: 2,
+                outcome: Outcome::Success,
+                probability: 0.2,
+            },
+            Mass {
+                duration_ms: 2,
+                outcome: Outcome::Success,
+                probability: 0.3,
+            },
+            Mass {
+                duration_ms: 3,
+                outcome: Outcome::TerminalError,
+                probability: 0.5,
+            },
+        ])
+        .unwrap();
+        assert_eq!(distribution.masses.len(), 2);
+        assert!(distribution.masses.iter().all(|mass| mass.duration_ms != 1));
+        assert!(distribution.masses.iter().any(|mass| {
+            mass.duration_ms == 2
+                && mass.outcome == Outcome::Success
+                && (mass.probability - 0.5).abs() < 1e-12
+        }));
+
+        let small = Pmf::new(vec![
+            Mass {
+                duration_ms: 4,
+                outcome: Outcome::Success,
+                probability: 1e-200,
+            },
+            Mass {
+                duration_ms: 5,
+                outcome: Outcome::Success,
+                probability: 0.5,
+            },
+            Mass {
+                duration_ms: 6,
+                outcome: Outcome::TerminalError,
+                probability: 0.5,
+            },
+        ])
+        .unwrap();
+        assert!(
+            small
+                .masses
+                .iter()
+                .any(|mass| mass.duration_ms == 4 && mass.probability > 0.0)
+        );
     }
     #[test]
     fn deadline_boundary_is_not_a_miss() {
@@ -1889,6 +2136,13 @@ mod tests {
                 && (m.probability - 0.75).abs() < 1e-12
         }));
         assert!(!result.masses.iter().any(|m| m.duration_ms == 7));
+        let fast = ExactDistribution::from([((2, Outcome::Success), 1.0)]);
+        let failure = ExactDistribution::from([((5, Outcome::TerminalError), 1.0)]);
+        let expected = oracle_mix(&[
+            (0.25, oracle_compose(&fast, &fast, Completion::Sequential)),
+            (0.75, failure),
+        ]);
+        assert_oracle_encloses(&result, &expected);
     }
     #[test]
     fn independent_enumeration_is_an_oracle_for_two_call_sequence() {
@@ -1924,16 +2178,258 @@ mod tests {
                 Limits::default(),
             )
             .unwrap();
-        // Reference enumerator intentionally uses direct pair enumeration and no PMF helpers.
-        let mut exact = 0.0;
-        for (ta, oa, pa) in [(4, Outcome::Success, 0.8), (9, Outcome::Success, 0.2)] {
-            for (tb, ob, pb) in [(3, Outcome::Success, 0.5), (8, Outcome::TerminalError, 0.5)] {
-                if ta + tb > 10 || oa != Outcome::Success || ob != Outcome::Success {
-                    exact += pa * pb;
-                }
-            }
-        }
+        let exact = oracle_compose(
+            &oracle_atoms(&left.masses),
+            &oracle_atoms(&right.masses),
+            Completion::Sequential,
+        );
+        assert_oracle_encloses(&analyzed, &exact);
+        let exact_miss = exact
+            .iter()
+            .filter(|((duration, outcome), _)| *duration > 10 || *outcome != Outcome::Success)
+            .map(|(_, probability)| probability)
+            .sum::<f64>();
         let bound = analyzed.deadline_miss(10);
-        assert!(bound.lower <= exact && exact <= bound.upper);
+        assert!(bound.lower <= exact_miss && exact_miss <= bound.upper);
+    }
+
+    #[test]
+    fn independent_oracle_covers_parallel_outcome_precedence() {
+        let left = pmf(vec![
+            Mass {
+                duration_ms: 2,
+                outcome: Outcome::RetryableError,
+                probability: 0.4,
+            },
+            Mass {
+                duration_ms: 3,
+                outcome: Outcome::TerminalError,
+                probability: 0.6,
+            },
+        ]);
+        let right = pmf(vec![
+            Mass {
+                duration_ms: 4,
+                outcome: Outcome::Timeout,
+                probability: 0.25,
+            },
+            Mass {
+                duration_ms: 5,
+                outcome: Outcome::Cancelled,
+                probability: 0.75,
+            },
+        ]);
+        let analyzed = left
+            .compose(
+                &right,
+                Completion::ParallelAll,
+                Some(Dependence::Independent),
+                Limits::default(),
+            )
+            .unwrap();
+        let expected = oracle_compose(
+            &oracle_atoms(&left.masses),
+            &oracle_atoms(&right.masses),
+            Completion::ParallelAll,
+        );
+        assert_oracle_encloses(&analyzed, &expected);
+    }
+
+    #[test]
+    fn independent_oracle_covers_mixtures_and_finite_repeats() {
+        let fast = pmf(vec![
+            Mass {
+                duration_ms: 2,
+                outcome: Outcome::Success,
+                probability: 0.75,
+            },
+            Mass {
+                duration_ms: 3,
+                outcome: Outcome::RetryableError,
+                probability: 0.25,
+            },
+        ]);
+        let slow = pmf(vec![Mass {
+            duration_ms: 5,
+            outcome: Outcome::Success,
+            probability: 1.0,
+        }]);
+        let fast_exact = oracle_atoms(&fast.masses);
+        let slow_exact = oracle_atoms(&slow.masses);
+        let mixture = mix_pmfs(
+            vec![(0.4, fast.clone()), (0.6, slow.clone())],
+            Limits::default(),
+        )
+        .unwrap();
+        assert_oracle_encloses(
+            &mixture,
+            &oracle_mix(&[(0.4, fast_exact.clone()), (0.6, slow_exact.clone())]),
+        );
+        let serial = repeat_pmf(fast.clone(), 3, RepeatMode::Serial, Limits::default()).unwrap();
+        assert_oracle_encloses(
+            &serial,
+            &oracle_repeat(&fast_exact, 3, Completion::Sequential),
+        );
+        let parallel = repeat_pmf(fast, 2, RepeatMode::ParallelAll, Limits::default()).unwrap();
+        assert_oracle_encloses(
+            &parallel,
+            &oracle_repeat(&fast_exact, 2, Completion::ParallelAll),
+        );
+    }
+
+    #[test]
+    fn independent_oracle_covers_retry_backoff_and_deadline() {
+        let body = pmf(vec![
+            Mass {
+                duration_ms: 2,
+                outcome: Outcome::RetryableError,
+                probability: 0.4,
+            },
+            Mass {
+                duration_ms: 3,
+                outcome: Outcome::Success,
+                probability: 0.6,
+            },
+        ]);
+        for (attempts, backoff, deadline) in [(3, 1, None), (3, 2, Some(7)), (1, 0, None)] {
+            let analyzed = retry_pmf(
+                body.clone(),
+                attempts,
+                backoff,
+                &[Outcome::RetryableError],
+                deadline,
+                Limits::default(),
+            )
+            .unwrap();
+            let expected = oracle_retry(&oracle_atoms(&body.masses), attempts, backoff, deadline);
+            assert_oracle_encloses(&analyzed, &expected);
+        }
+    }
+
+    #[test]
+    fn independent_oracle_covers_timeout_and_hedge() {
+        use tailcheck_ir::{DependencyId, ResourceGroupId, WorkloadId};
+        let endpoint = EndpointId::new("timeout_ep").unwrap();
+        let dependency = DependencyId::new("timeout_dep").unwrap();
+        let workload = WorkloadId::new("timeout_workload").unwrap();
+        let group = ResourceGroupId::new("timeout_group").unwrap();
+        let call = NodeId::new("timeout_call").unwrap();
+        let root = NodeId::new("timeout_root").unwrap();
+        let graph = ExecutionGraph {
+            roots: BTreeMap::from([(endpoint.clone(), root.clone())]),
+            nodes: BTreeMap::from([
+                (
+                    root.clone(),
+                    tailcheck_ir::Node {
+                        id: root.clone(),
+                        source: None,
+                        operation: Operation::Timeout {
+                            deadline_ms: 5,
+                            body: call.clone(),
+                            cancel: CancelPolicy::Cancel,
+                        },
+                    },
+                ),
+                (
+                    call.clone(),
+                    tailcheck_ir::Node {
+                        id: call.clone(),
+                        source: None,
+                        operation: Operation::Call {
+                            contract: dependency.clone(),
+                        },
+                    },
+                ),
+            ]),
+            conditions: BTreeMap::new(),
+            edges: vec![tailcheck_ir::GraphEdge {
+                from: root.clone(),
+                to: call.clone(),
+                kind: tailcheck_ir::EdgeKind::Timeout,
+                ordinal: 0,
+            }],
+            dependency_uses: vec![],
+        };
+        let contract = tailcheck_contracts::DependencyContract {
+            id: dependency.clone(),
+            workload: workload.clone(),
+            load_rps: 1.0,
+            load_range: tailcheck_contracts::LoadRange {
+                min_rps: 0.0,
+                max_rps: 2.0,
+            },
+            load_assumptions: None,
+            resource_group: group.clone(),
+            provenance: tailcheck_contracts::Provenance::Synthetic {
+                source: "oracle-fixture".into(),
+            },
+            measurement: tailcheck_contracts::MeasurementMetadata {
+                window: "fixture".into(),
+                sample_count: 0,
+                observed_load: tailcheck_contracts::LoadRange {
+                    min_rps: 0.0,
+                    max_rps: 2.0,
+                },
+                expires_at: None,
+            },
+            outcomes: vec![
+                tailcheck_contracts::OutcomePoint(3, 0.4, Outcome::Success),
+                tailcheck_contracts::OutcomePoint(8, 0.6, Outcome::TerminalError),
+            ],
+        };
+        let contracts = ContractSet {
+            workloads: BTreeMap::new(),
+            resource_groups: BTreeMap::new(),
+            dependencies: BTreeMap::from([(dependency, contract)]),
+            endpoints: BTreeMap::new(),
+        };
+        let (timed, _) = evaluate_endpoint(
+            &endpoint,
+            &EndpointSlo {
+                workload,
+                deadline_ms: 5,
+                max_miss_probability: 1.0,
+            },
+            &graph,
+            &contracts,
+            Some(Dependence::Independent),
+            Limits::default(),
+        )
+        .unwrap();
+        let body_exact = ExactDistribution::from([
+            ((3, Outcome::Success), 0.4),
+            ((8, Outcome::TerminalError), 0.6),
+        ]);
+        let expected = oracle_timeout(&body_exact, 5);
+        assert_oracle_encloses(&timed, &expected);
+
+        let body = pmf(vec![
+            Mass {
+                duration_ms: 3,
+                outcome: Outcome::Success,
+                probability: 0.4,
+            },
+            Mass {
+                duration_ms: 8,
+                outcome: Outcome::TerminalError,
+                probability: 0.6,
+            },
+        ]);
+        let backup = pmf(vec![
+            Mass {
+                duration_ms: 2,
+                outcome: Outcome::Success,
+                probability: 0.5,
+            },
+            Mass {
+                duration_ms: 4,
+                outcome: Outcome::RetryableError,
+                probability: 0.5,
+            },
+        ]);
+        let hedged = hedge_pmf(&body, &backup, 2, CancelPolicy::Cancel, Limits::default()).unwrap();
+        let expected = oracle_hedge(&body_exact, &oracle_atoms(&backup.masses), 2);
+        assert_oracle_encloses(&hedged, &expected);
+        assert!(hedge_pmf(&body, &backup, 2, CancelPolicy::Continue, Limits::default()).is_err());
     }
 }

@@ -23,7 +23,7 @@ Canonicalize paths before writes and guard against traversal and symlink escape.
 
 ## Supply chain and reporting
 
-Review dependencies, licenses, action versions, and permissions. CI should use least privilege, especially for forked changes. Security controls listed here are requirements and have not been independently audited.
+Review dependencies, licenses, action versions, and permissions. Pin third-party GitHub Actions to full commit SHAs and annotate each pin with the reviewed upstream release or ref. Declare the minimum workflow token permissions; validation workflows should use read-only repository access. Disable checkout credential persistence when later steps do not need authenticated Git operations. Review action updates against the upstream release or commit and rerun the workflow checks. CI should use least privilege, especially for forked changes. Security controls listed here are requirements and have not been independently audited.
 
 ## M2 implemented controls
 

@@ -2,13 +2,15 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use std::{
+    collections::BTreeSet,
     fs,
     io::{self, Read, Write},
     path::PathBuf,
 };
 use tailcheck_analysis::{Dependence, Limits, evaluate_endpoint};
+use tailcheck_contracts::{DependencyContract, Provenance};
 use tailcheck_dsl::{ValidatedProject, parse_str};
-use tailcheck_ir::Diagnostic;
+use tailcheck_ir::{Diagnostic, ExecutionGraph, Operation};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -132,8 +134,85 @@ struct EndpointResult<'a> {
     latency_miss_upper: f64,
     unsuccessful_lower: f64,
     unsuccessful_upper: f64,
-    assumptions: Vec<&'static str>,
+    assumptions: Vec<String>,
+    dependency_evidence: Vec<DependencyEvidence<'a>>,
     diagnostics: Vec<String>,
+}
+#[derive(Clone, Serialize)]
+struct DependencyEvidence<'a> {
+    dependency: &'a str,
+    provenance_kind: &'static str,
+    provenance_source: &'a str,
+    sample_count: u64,
+    target_load_rps: f64,
+    load_range_min_rps: f64,
+    load_range_max_rps: f64,
+}
+
+fn classify_bounds(lower: f64, upper: f64, budget: f64) -> Result<&'static str, &'static str> {
+    if !lower.is_finite()
+        || !upper.is_finite()
+        || !budget.is_finite()
+        || lower < 0.0
+        || lower > upper
+        || upper > 1.0
+        || !(0.0..=1.0).contains(&budget)
+    {
+        return Err("probability bounds must be finite, ordered, and within [0, 1]");
+    }
+    Ok(if upper <= budget {
+        "PASS"
+    } else if lower > budget {
+        "FAIL"
+    } else {
+        "INCONCLUSIVE"
+    })
+}
+
+fn endpoint_dependency_ids(
+    endpoint: &tailcheck_ir::EndpointId,
+    graph: &ExecutionGraph,
+) -> BTreeSet<tailcheck_ir::DependencyId> {
+    let mut ids = BTreeSet::new();
+    let mut visited = BTreeSet::new();
+    let mut pending = graph
+        .roots
+        .get(endpoint)
+        .into_iter()
+        .cloned()
+        .collect::<Vec<_>>();
+    while let Some(id) = pending.pop() {
+        if !visited.insert(id.clone()) {
+            continue;
+        }
+        if let Some(node) = graph.nodes.get(&id) {
+            if let Operation::Call { contract } = &node.operation {
+                ids.insert(contract.clone());
+            }
+            pending.extend(node.operation.child_ids().into_iter().cloned());
+        }
+    }
+    ids
+}
+
+fn dependency_evidence<'a>(contract: &'a DependencyContract) -> DependencyEvidence<'a> {
+    let (provenance_kind, provenance_source) = match &contract.provenance {
+        Provenance::Synthetic { source } => ("synthetic", source.as_str()),
+        Provenance::Empirical { source } => ("empirical", source.as_str()),
+        Provenance::Measured { source } => ("measured", source.as_str()),
+        Provenance::Configured { source } => ("configured", source.as_str()),
+        Provenance::Inferred { source } => ("inferred", source.as_str()),
+        Provenance::Manual { source } => ("manual", source.as_str()),
+    };
+    DependencyEvidence {
+        dependency: contract.id.as_str(),
+        provenance_kind,
+        provenance_source,
+        sample_count: contract.measurement.sample_count,
+        target_load_rps: contract.load_rps,
+        load_range_min_rps: contract.load_range.min_rps,
+        load_range_max_rps: contract.load_range.max_rps,
+    }
 }
 #[derive(Serialize)]
 struct AnalysisOutput<'a> {
@@ -171,6 +250,38 @@ fn analyze(
     let mut results = Vec::new();
     let mut status = 0u8;
     for (id, slo) in &project.contracts.endpoints {
+        let evidence = endpoint_dependency_ids(id, &project.graph)
+            .iter()
+            .filter_map(|dependency| project.contracts.dependencies.get(dependency))
+            .map(dependency_evidence)
+            .collect::<Vec<_>>();
+        let missing_statistical_bounds = evidence
+            .iter()
+            .any(|item| matches!(item.provenance_kind, "empirical" | "measured"));
+        let workload_profile_unmodeled = project
+            .contracts
+            .workloads
+            .get(&slo.workload)
+            .is_some_and(|workload| workload.profile.is_some());
+        let mut assumptions = vec![
+            "outward-rounded f64 arithmetic encloses the supplied probability masses".to_string(),
+            "the supplied dependency distributions apply throughout their declared load ranges"
+                .to_string(),
+        ];
+        assumptions.push(if independent {
+            "independent dependency outcomes, repeated executions, and stochastic choices are assumed".to_string()
+        } else {
+            "independence was not asserted, so composition cannot be certified".to_string()
+        });
+        if missing_statistical_bounds {
+            assumptions.push(
+                "empirical/measured samples lack confidence bounds; verdict widened to [0, 1]"
+                    .into(),
+            );
+        }
+        if workload_profile_unmodeled {
+            assumptions.push("workload request mix is not represented in the operation graph; verdict widened to [0, 1]".into());
+        }
         let dependence = independent.then_some(Dependence::Independent);
         let result = evaluate_endpoint(
             id,
@@ -182,15 +293,25 @@ fn analyze(
         );
         let row = match result {
             Ok((pmf, b)) => {
-                let latency = pmf.latency_miss(slo.deadline_ms);
-                let unsuccessful = pmf.unsuccessful();
-                let verdict = if b.upper <= slo.max_miss_probability {
-                    "PASS"
-                } else if b.lower > slo.max_miss_probability {
-                    "FAIL"
+                let uncertainty_requires_fallback =
+                    missing_statistical_bounds || workload_profile_unmodeled;
+                let (b, latency, unsuccessful) = if uncertainty_requires_fallback {
+                    let full = tailcheck_analysis::ProbabilityBounds {
+                        lower: 0.0,
+                        upper: 1.0,
+                    };
+                    (full, full, full)
                 } else {
-                    "INCONCLUSIVE"
+                    (b, pmf.latency_miss(slo.deadline_ms), pmf.unsuccessful())
                 };
+                let (verdict, verdict_diagnostics) =
+                    match classify_bounds(b.lower, b.upper, slo.max_miss_probability) {
+                        Ok(value) => (value, Vec::new()),
+                        Err(message) => {
+                            status = status.max(3);
+                            ("INVALID", vec![message.to_string()])
+                        }
+                    };
                 if verdict == "FAIL" {
                     status = status.max(1)
                 } else if verdict == "INCONCLUSIVE" {
@@ -206,10 +327,9 @@ fn analyze(
                     latency_miss_upper: latency.upper,
                     unsuccessful_lower: unsuccessful.lower,
                     unsuccessful_upper: unsuccessful.upper,
-                    assumptions: vec![
-                        "independent dependency outcomes, repeated executions, and stochastic choices",
-                    ],
-                    diagnostics: Vec::new(),
+                    assumptions,
+                    dependency_evidence: evidence,
+                    diagnostics: verdict_diagnostics,
                 }
             }
             Err(e) => {
@@ -237,13 +357,8 @@ fn analyze(
                     latency_miss_upper: 1.0,
                     unsuccessful_lower: 0.0,
                     unsuccessful_upper: 1.0,
-                    assumptions: if independent {
-                        vec![
-                            "independent dependency outcomes, repeated executions, and stochastic choices",
-                        ]
-                    } else {
-                        Vec::new()
-                    },
+                    assumptions,
+                    dependency_evidence: evidence,
                     diagnostics: vec![format!("{e:?}")],
                 }
             }
@@ -252,7 +367,7 @@ fn analyze(
     }
     let value = AnalysisOutput {
         schema_version: 1,
-        valid: true,
+        valid: status < 3,
         analysis_performed: true,
         endpoints: results,
     };
@@ -438,6 +553,17 @@ mod tests {
     use super::*;
     use clap::Parser;
     #[test]
+    fn verdict_bounds_require_finite_ordered_probabilities() {
+        assert_eq!(classify_bounds(0.0, 0.01, 0.01), Ok("PASS"));
+        assert_eq!(classify_bounds(0.011, 0.02, 0.01), Ok("FAIL"));
+        assert_eq!(classify_bounds(0.009, 0.011, 0.01), Ok("INCONCLUSIVE"));
+        assert_eq!(classify_bounds(0.01, 0.02, 0.01), Ok("INCONCLUSIVE"));
+        assert!(classify_bounds(f64::NAN, 0.2, 0.3).is_err());
+        assert!(classify_bounds(0.4, 0.3, 0.5).is_err());
+        assert!(classify_bounds(0.0, 1.01, 0.5).is_err());
+        assert!(classify_bounds(0.0, 0.1, f64::INFINITY).is_err());
+    }
+    #[test]
     fn cli_help_parses() {
         let a = Args::try_parse_from(["tailcheck", "--help"]);
         assert!(a.is_err());
@@ -521,6 +647,87 @@ mod tests {
         assert_eq!(value["endpoints"][0]["verdict"], "PASS");
         assert!(value["endpoints"][0]["lower"].as_f64().unwrap() <= 0.005);
         assert!(value["endpoints"][0]["upper"].as_f64().unwrap() >= 0.005);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn empirical_evidence_without_confidence_bounds_is_inconclusive() {
+        let path = std::env::temp_dir().join(format!(
+            "tailcheck-analyze-empirical-{}.toml",
+            std::process::id()
+        ));
+        let config = STARTER
+            .replace("kind = \"synthetic\"", "kind = \"empirical\"")
+            .replace("sample_count = 0", "sample_count = 100");
+        fs::write(&path, config).unwrap();
+        let mut output = Vec::new();
+        let code = execute(
+            Args {
+                format: Format::Json,
+                command: Command::Analyze {
+                    config: path.clone(),
+                    assume_independent: true,
+                    max_support: 100_000,
+                    max_intermediate: 100_000,
+                    max_operations: 100_000,
+                    max_work: 1_000_000,
+                },
+            },
+            &mut output,
+        );
+        assert_eq!(code, 2);
+        let value: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        let endpoint = &value["endpoints"][0];
+        assert_eq!(endpoint["verdict"], "INCONCLUSIVE");
+        assert_eq!(endpoint["lower"], 0.0);
+        assert_eq!(endpoint["upper"], 1.0);
+        assert_eq!(
+            endpoint["dependency_evidence"][0]["provenance_kind"],
+            "empirical"
+        );
+        assert_eq!(endpoint["dependency_evidence"][0]["sample_count"], 100);
+        assert!(
+            endpoint["assumptions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| { item.as_str().unwrap().contains("confidence bounds") })
+        );
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn unmodeled_workload_mix_cannot_produce_a_certified_verdict() {
+        let path = std::env::temp_dir().join(format!(
+            "tailcheck-analyze-workload-profile-{}.toml",
+            std::process::id()
+        ));
+        let config = STARTER.replace(
+            "traffic_class = \"checkout\"",
+            "traffic_class = \"checkout\"\n\n[workloads.checkout.profile]\nschema_version = 1\nrequest_mix = { standard = 1.0 }\n\n[workloads.checkout.profile.provenance]\nkind = \"configured\"\nsource = \"test\"",
+        );
+        fs::write(&path, config).unwrap();
+        let mut output = Vec::new();
+        let code = execute(
+            Args {
+                format: Format::Json,
+                command: Command::Analyze {
+                    config: path.clone(),
+                    assume_independent: true,
+                    max_support: 100_000,
+                    max_intermediate: 100_000,
+                    max_operations: 100_000,
+                    max_work: 1_000_000,
+                },
+            },
+            &mut output,
+        );
+        assert_eq!(code, 2);
+        let value: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        let endpoint = &value["endpoints"][0];
+        assert_eq!(endpoint["verdict"], "INCONCLUSIVE");
+        assert_eq!(endpoint["lower"], 0.0);
+        assert_eq!(endpoint["upper"], 1.0);
         let _ = fs::remove_file(path);
     }
 }
