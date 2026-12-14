@@ -2,6 +2,8 @@
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+use microlp::{ComparisonOp, OptimizationDirection, Problem, SolutionStatus};
 use tailcheck_contracts::{ContractSet, EndpointSlo, has_normalized_probability_mass};
 use tailcheck_ir::{
     CancelPolicy, CountSpec, EndpointId, ExecutionGraph, NodeId, Operation, Outcome, RepeatMode,
@@ -56,6 +58,7 @@ pub struct Limits {
     pub max_intermediate: usize,
     pub max_operations: usize,
     pub max_work: usize,
+    pub max_joint_states: usize,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -64,6 +67,7 @@ impl Default for Limits {
             max_intermediate: 100_000,
             max_operations: 100_000,
             max_work: 1_000_000,
+            max_joint_states: 16_384,
         }
     }
 }
@@ -460,17 +464,19 @@ pub fn evaluate_unrestricted_direct_calls(
         }
     };
 
-    let mut definite_deadline_events = Vec::with_capacity(calls.len());
-    let mut possible_deadline_events = Vec::with_capacity(calls.len());
-    let mut definite_latency_events = Vec::with_capacity(calls.len());
-    let mut possible_latency_events = Vec::with_capacity(calls.len());
-    let mut failure_events = Vec::with_capacity(calls.len());
+    let call_count = calls.len();
+    let mut pmfs = Vec::with_capacity(call_count);
+    let mut definite_deadline_events = Vec::with_capacity(call_count);
+    let mut possible_deadline_events = Vec::with_capacity(call_count);
+    let mut definite_latency_events = Vec::with_capacity(call_count);
+    let mut possible_latency_events = Vec::with_capacity(call_count);
+    let mut failure_events = Vec::with_capacity(call_count);
     let sequential_threshold = if parallel {
         endpoint.deadline_ms
     } else {
-        endpoint.deadline_ms / u64::try_from(calls.len()).map_err(|_| AnalysisError::WorkLimit)?
+        endpoint.deadline_ms / u64::try_from(call_count).map_err(|_| AnalysisError::WorkLimit)?
     };
-    for (call_index, contract_id) in calls.into_iter().enumerate() {
+    for contract_id in calls {
         let contract = contracts
             .dependencies
             .get(contract_id)
@@ -495,24 +501,24 @@ pub fn evaluate_unrestricted_direct_calls(
                 })
                 .collect(),
         )?;
-        let definite_deadline = pmf.deadline_miss(endpoint.deadline_ms);
+        let deadline_miss = pmf.deadline_miss(endpoint.deadline_ms);
         let possible_deadline = if parallel {
-            definite_deadline
+            deadline_miss
         } else {
             pmf.probability_for(|mass| {
                 mass.duration_ms > sequential_threshold || mass.outcome != Outcome::Success
             })
         };
-        let definite_latency = pmf.latency_miss(endpoint.deadline_ms);
+        let latency_miss = pmf.latency_miss(endpoint.deadline_ms);
         let possible_latency = if parallel {
-            definite_latency
+            latency_miss
         } else {
             pmf.probability_for(|mass| mass.duration_ms > sequential_threshold)
         };
-        definite_deadline_events.push(definite_deadline);
+        definite_deadline_events.push(deadline_miss);
         possible_deadline_events.push(possible_deadline);
-        definite_latency_events.push(if parallel || call_index == 0 {
-            definite_latency
+        definite_latency_events.push(if parallel || pmfs.is_empty() {
+            latency_miss
         } else {
             ProbabilityBounds {
                 lower: 0.0,
@@ -521,24 +527,77 @@ pub fn evaluate_unrestricted_direct_calls(
         });
         possible_latency_events.push(possible_latency);
         failure_events.push(pmf.unsuccessful());
+        pmfs.push(pmf);
     }
-    let deadline_lower = frechet_union_bounds(&definite_deadline_events)?.lower;
-    let deadline_upper = frechet_union_bounds(&possible_deadline_events)?.upper;
-    let latency_lower = frechet_union_bounds(&definite_latency_events)?.lower;
-    let latency_upper = frechet_union_bounds(&possible_latency_events)?.upper;
-    if deadline_lower > deadline_upper || latency_lower > latency_upper {
-        return Err(AnalysisError::InvalidProbability);
+    let mut joint_state_count = 1usize;
+    for pmf in &pmfs {
+        joint_state_count = joint_state_count.saturating_mul(pmf.masses.len());
+        if joint_state_count > limits.max_joint_states {
+            break;
+        }
     }
+    if joint_state_count > limits.max_joint_states {
+        return Ok(EndpointBounds {
+            deadline_miss: ProbabilityBounds {
+                lower: frechet_union_bounds(&definite_deadline_events)?.lower,
+                upper: frechet_union_bounds(&possible_deadline_events)?.upper,
+            },
+            latency_miss: ProbabilityBounds {
+                lower: frechet_union_bounds(&definite_latency_events)?.lower,
+                upper: frechet_union_bounds(&possible_latency_events)?.upper,
+            },
+            unsuccessful: frechet_union_bounds(&failure_events)?,
+        });
+    }
+    let deadline_miss = joint_event_bounds(
+        &pmfs,
+        |state| {
+            if parallel {
+                state.iter().any(|mass| {
+                    mass.duration_ms > endpoint.deadline_ms || mass.outcome != Outcome::Success
+                })
+            } else {
+                let mut elapsed = 0u64;
+                for mass in state {
+                    elapsed = elapsed.saturating_add(mass.duration_ms);
+                    if mass.outcome != Outcome::Success {
+                        return true;
+                    }
+                }
+                elapsed > endpoint.deadline_ms
+            }
+        },
+        limits,
+    )?;
+    let latency_miss = joint_event_bounds(
+        &pmfs,
+        |state| {
+            if parallel {
+                state
+                    .iter()
+                    .any(|mass| mass.duration_ms > endpoint.deadline_ms)
+            } else {
+                let mut elapsed = 0u64;
+                for mass in state {
+                    elapsed = elapsed.saturating_add(mass.duration_ms);
+                    if mass.outcome != Outcome::Success {
+                        break;
+                    }
+                }
+                elapsed > endpoint.deadline_ms
+            }
+        },
+        limits,
+    )?;
+    let unsuccessful = joint_event_bounds(
+        &pmfs,
+        |state| state.iter().any(|mass| mass.outcome != Outcome::Success),
+        limits,
+    )?;
     Ok(EndpointBounds {
-        deadline_miss: ProbabilityBounds {
-            lower: deadline_lower,
-            upper: deadline_upper,
-        },
-        latency_miss: ProbabilityBounds {
-            lower: latency_lower,
-            upper: latency_upper,
-        },
-        unsuccessful: frechet_union_bounds(&failure_events)?,
+        deadline_miss,
+        latency_miss,
+        unsuccessful,
     })
 }
 
@@ -564,6 +623,226 @@ pub fn frechet_union_bounds(
         upper = next_up(upper + event.upper).min(1.0);
     }
     Ok(ProbabilityBounds { lower, upper })
+}
+
+/// Optimizes a Boolean endpoint event over all joint laws with the supplied
+/// finite marginals. The reported interval comes from independently checked
+/// dual feasible solutions; an unverified solver result is never returned.
+fn joint_event_bounds(
+    pmfs: &[Pmf],
+    event_by_state: impl Fn(&[Mass]) -> bool,
+    limits: Limits,
+) -> Result<ProbabilityBounds, AnalysisError> {
+    if pmfs.is_empty() {
+        return Err(AnalysisError::Empty);
+    }
+    let mut state_count = 1usize;
+    for pmf in pmfs {
+        if pmf.masses.is_empty() {
+            return Err(AnalysisError::Empty);
+        }
+        state_count = state_count
+            .checked_mul(pmf.masses.len())
+            .ok_or(AnalysisError::WorkLimit)?;
+        if state_count > limits.max_joint_states {
+            return Err(AnalysisError::SupportLimit {
+                needed: state_count,
+                limit: limits.max_joint_states,
+            });
+        }
+    }
+    let marginal_rows = pmfs.iter().try_fold(0usize, |total, pmf| {
+        total
+            .checked_add(pmf.masses.len().saturating_sub(1))
+            .ok_or(AnalysisError::WorkLimit)
+    })?;
+    let row_count = 1usize
+        .checked_add(marginal_rows)
+        .ok_or(AnalysisError::WorkLimit)?;
+    let model_work = state_count
+        .checked_mul(row_count)
+        .ok_or(AnalysisError::WorkLimit)?;
+    let total_work = model_work.checked_mul(6).ok_or(AnalysisError::WorkLimit)?;
+    if total_work > limits.max_work {
+        return Err(AnalysisError::WorkLimit);
+    }
+    charge_work(total_work)?;
+
+    let mut rhs = Vec::with_capacity(row_count);
+    rhs.push(1.0);
+    let mut probability_uncertainty = 0.0f64;
+    for pmf in pmfs {
+        let total = pmf.masses.iter().map(|mass| mass.probability).sum::<f64>();
+        if !total.is_finite() || total <= 0.0 {
+            return Err(AnalysisError::InvalidProbability);
+        }
+        let mut marginals = pmf
+            .masses
+            .iter()
+            .map(|mass| mass.probability / total)
+            .collect::<Vec<_>>();
+        let last = marginals.len() - 1;
+        marginals[last] = 1.0 - marginals[..last].iter().sum::<f64>();
+        if !marginals[last].is_finite() || !(0.0..=1.0).contains(&marginals[last]) {
+            return Err(AnalysisError::InvalidProbability);
+        }
+        for (index, _) in pmf.masses.iter().enumerate() {
+            let nominal = marginals[index];
+            let bounds = pmf.probability_bounds[index];
+            probability_uncertainty = next_up(
+                probability_uncertainty
+                    + (nominal - bounds.lower).abs().max((bounds.upper - nominal).abs()),
+            );
+        }
+        rhs.extend(marginals.iter().take(last).copied());
+    }
+    let mut objectives = Vec::with_capacity(state_count);
+
+    let mut row_offsets = Vec::with_capacity(pmfs.len());
+    let mut offset = 1usize;
+    for pmf in pmfs {
+        row_offsets.push(offset);
+        offset = offset
+            .checked_add(pmf.masses.len().saturating_sub(1))
+            .ok_or(AnalysisError::WorkLimit)?;
+    }
+    for mut state in 0..state_count {
+        let mut selected = Vec::with_capacity(pmfs.len());
+        for pmf in pmfs {
+            let index = state % pmf.masses.len();
+            state /= pmf.masses.len();
+            selected.push(pmf.masses[index]);
+        }
+        objectives.push(f64::from(event_by_state(&selected)));
+    }
+
+    let lower = certified_joint_bound(pmfs, &rhs, &row_offsets, &objectives, false)?;
+    let upper = certified_joint_bound(pmfs, &rhs, &row_offsets, &objectives, true)?;
+    let lower = (lower - probability_uncertainty).max(0.0);
+    let upper = (upper + probability_uncertainty).min(1.0);
+    if lower > upper {
+        return Err(AnalysisError::InvalidProbability);
+    }
+    Ok(ProbabilityBounds { lower, upper })
+}
+
+fn certified_joint_bound(
+    pmfs: &[Pmf],
+    rhs: &[f64],
+    row_offsets: &[usize],
+    objectives: &[f64],
+    maximize_event: bool,
+) -> Result<f64, AnalysisError> {
+    // The dual has one free variable per normalization/marginal equality.
+    let direction = if maximize_event {
+        OptimizationDirection::Minimize
+    } else {
+        OptimizationDirection::Maximize
+    };
+    let mut problem = Problem::new(direction);
+    problem.set_time_limit(Duration::from_secs(2));
+    let dual = rhs
+        .iter()
+        .map(|value| problem.add_var(*value, (f64::NEG_INFINITY, f64::INFINITY)))
+        .collect::<Vec<_>>();
+    let mut state_count = 1usize;
+    for pmf in pmfs {
+        state_count = state_count
+            .checked_mul(pmf.masses.len())
+            .ok_or(AnalysisError::WorkLimit)?;
+    }
+    for (state_id, event_value) in objectives.iter().enumerate() {
+        let mut state = state_id;
+        let mut terms = Vec::with_capacity(rhs.len());
+        terms.push((dual[0], 1.0));
+        for (call_index, pmf) in pmfs.iter().enumerate() {
+            let outcome_index = state % pmf.masses.len();
+            state /= pmf.masses.len();
+            if outcome_index + 1 < pmf.masses.len() {
+                terms.push((dual[row_offsets[call_index] + outcome_index], 1.0));
+            }
+        }
+        let (comparison, value) = if maximize_event {
+            (ComparisonOp::Ge, *event_value)
+        } else {
+            (ComparisonOp::Le, *event_value)
+        };
+        problem.add_constraint(terms, comparison, value);
+    }
+    let outcome = problem
+        .solve()
+        .map_err(|error| AnalysisError::Unsupported(format!("joint LP did not solve: {error:?}")))?;
+    let solution = outcome
+        .into_solution()
+        .map_err(|_| AnalysisError::Unsupported("joint LP was interrupted".into()))?;
+    if solution.status() != SolutionStatus::Optimal {
+        return Err(AnalysisError::Unsupported(
+            "joint LP optimality was not proven".into(),
+        ));
+    }
+
+    let dual_values = dual
+        .iter()
+        .map(|var| solution.var_value_raw(*var))
+        .collect::<Vec<_>>();
+    if dual_values.iter().any(|value| !value.is_finite()) {
+        return Err(AnalysisError::Unsupported(
+            "joint LP returned a non-finite certificate".into(),
+        ));
+    }
+
+    let mut max_violation = 0.0f64;
+    for (state_id, event_value) in objectives.iter().enumerate() {
+        let mut state = state_id;
+        let mut lhs = dual_values[0];
+        let mut magnitude = lhs.abs();
+        for (call_index, pmf) in pmfs.iter().enumerate() {
+            let outcome_index = state % pmf.masses.len();
+            state /= pmf.masses.len();
+            if outcome_index + 1 < pmf.masses.len() {
+                let term = dual_values[row_offsets[call_index] + outcome_index];
+                lhs += term;
+                magnitude += term.abs();
+            }
+        }
+        if !lhs.is_finite() || !magnitude.is_finite() {
+            return Err(AnalysisError::Unsupported(
+                "joint LP certificate overflowed".into(),
+            ));
+        }
+        let rounding_margin = next_up(magnitude * (pmfs.len() as f64 + 2.0) * f64::EPSILON);
+        let violation = if maximize_event {
+            *event_value - lhs
+        } else {
+            lhs - *event_value
+        };
+        max_violation = max_violation.max(violation + rounding_margin);
+    }
+    let mut objective = 0.0f64;
+    let mut objective_magnitude = 0.0f64;
+    for (coefficient, value) in rhs.iter().zip(&dual_values) {
+        let term = coefficient * value;
+        objective += term;
+        objective_magnitude += term.abs();
+    }
+    if !objective.is_finite() || !objective_magnitude.is_finite() {
+        return Err(AnalysisError::Unsupported(
+            "joint LP certificate objective overflowed".into(),
+        ));
+    }
+    let objective_margin = next_up(objective_magnitude * (rhs.len() as f64 + 2.0) * f64::EPSILON);
+    let margin = next_up(max_violation.max(0.0) + objective_margin);
+    let bound = if maximize_event {
+        next_up(objective + margin).min(1.0)
+    } else {
+        next_down(objective - margin).max(0.0)
+    };
+    if !bound.is_finite() {
+        return Err(AnalysisError::Unsupported(
+            "joint LP certificate was not finite".into(),
+        ));
+    }
+    Ok(bound)
 }
 
 fn evaluate_node(
@@ -1520,6 +1799,68 @@ mod tests {
     }
 
     #[test]
+    fn unrestricted_joint_lp_tightens_small_sequential_sum_bounds() {
+        use tailcheck_ir::{Node, Operation};
+        let first = NodeId::new("first").unwrap();
+        let second = NodeId::new("second").unwrap();
+        let first_contract = tailcheck_ir::DependencyId::new("first_dep").unwrap();
+        let second_contract = tailcheck_ir::DependencyId::new("second_dep").unwrap();
+        let root = NodeId::new("sequence").unwrap();
+        let nodes = BTreeMap::from([
+            (
+                first.clone(),
+                Node {
+                    id: first.clone(),
+                    source: None,
+                    operation: Operation::Call {
+                        contract: first_contract.clone(),
+                    },
+                },
+            ),
+            (
+                second.clone(),
+                Node {
+                    id: second.clone(),
+                    source: None,
+                    operation: Operation::Call {
+                        contract: second_contract.clone(),
+                    },
+                },
+            ),
+            (
+                root.clone(),
+                Node {
+                    id: root.clone(),
+                    source: None,
+                    operation: Operation::Sequential {
+                        children: vec![first, second],
+                    },
+                },
+            ),
+        ]);
+        let outcomes = vec![
+            (1, 0.6, Outcome::Success),
+            (6, 0.4, Outcome::Success),
+        ];
+        let dependencies = BTreeMap::from([
+            (
+                first_contract,
+                synthetic_contract("first_dep", outcomes.clone()),
+            ),
+            (
+                second_contract,
+                synthetic_contract("second_dep", outcomes),
+            ),
+        ]);
+        let bounds = evaluate_manual_unrestricted(root, nodes, dependencies, Limits::default())
+            .unwrap();
+        assert!(bounds.deadline_miss.lower <= 0.0);
+        assert!(bounds.deadline_miss.upper >= 0.4);
+        assert!(bounds.deadline_miss.upper < 0.41);
+        assert!(bounds.latency_miss.upper < 0.41);
+    }
+
+    #[test]
     fn unrestricted_sequential_headline_is_definitely_over_budget() {
         use tailcheck_ir::{Node, Operation};
         let product = synthetic_contract(
@@ -1737,6 +2078,7 @@ mod tests {
             max_intermediate: 2,
             max_operations: 10,
             max_work: 2,
+            max_joint_states: 100,
         };
         assert!(
             left.compose(
@@ -2049,7 +2391,8 @@ mod tests {
                     max_support: 0,
                     max_intermediate: 10,
                     max_operations: 10,
-                    max_work: 4
+                    max_work: 4,
+                    max_joint_states: 100,
                 }
             ),
             Err(AnalysisError::SupportLimit { .. })

@@ -94,6 +94,7 @@ pub fn execute(args: Args, out: &mut impl Write) -> u8 {
                 max_intermediate,
                 max_operations,
                 max_work,
+                max_joint_states: Limits::default().max_joint_states,
             },
             args.format,
             out,

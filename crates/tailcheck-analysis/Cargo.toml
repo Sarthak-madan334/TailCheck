@@ -9,6 +9,7 @@ publish = false
 serde.workspace = true
 tailcheck-ir = { path = "../tailcheck-ir" }
 tailcheck-contracts = { path = "../tailcheck-contracts" }
+microlp.workspace = true
 
 [lints]
 workspace = true

@@ -20,6 +20,7 @@ toml = "0.8"
 serde_path_to_error = "0.1"
 clap = { version = "4", features = ["derive"] }
 proptest = "1"
+microlp = "0.6.0"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
