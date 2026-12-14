@@ -20,6 +20,66 @@ pub enum Provenance {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OutcomePoint(pub u64, pub f64, pub tailcheck_ir::Outcome);
 
+/// Returns whether finite probabilities in `[0, 1]` can sum to one after
+/// accounting for the adjacent-float enclosure used by the analyzer.
+///
+/// This does not normalize values or accept an arbitrary absolute epsilon.
+pub fn has_normalized_probability_mass(probabilities: impl IntoIterator<Item = f64>) -> bool {
+    let mut lower = 0.0;
+    let mut upper = 0.0;
+    let mut count = 0usize;
+    let mut exact_ones = 0usize;
+    let mut other_positive = false;
+    for probability in probabilities {
+        count += 1;
+        if !probability.is_finite() || !(0.0..=1.0).contains(&probability) {
+            return false;
+        }
+        if probability == 1.0 {
+            exact_ones += 1;
+        } else if probability > 0.0 {
+            other_positive = true;
+        }
+        let (input_lower, input_upper) = if probability == 0.0 || probability == 1.0 {
+            (probability, probability)
+        } else {
+            (
+                next_down(probability).max(0.0),
+                next_up(probability).min(1.0),
+            )
+        };
+        lower = next_down(lower + input_lower).max(0.0);
+        upper = next_up(upper + input_upper).min(1.0);
+    }
+    count > 0
+        && exact_ones <= 1
+        && !(exact_ones == 1 && other_positive)
+        && lower <= 1.0
+        && upper >= 1.0
+}
+
+fn next_up(value: f64) -> f64 {
+    if value.is_nan() || value == f64::INFINITY {
+        return value;
+    }
+    if value == 0.0 {
+        return f64::from_bits(1);
+    }
+    let bits = value.to_bits();
+    f64::from_bits(if value > 0.0 { bits + 1 } else { bits - 1 })
+}
+
+fn next_down(value: f64) -> f64 {
+    if value.is_nan() || value == f64::NEG_INFINITY {
+        return value;
+    }
+    if value == 0.0 {
+        return -f64::from_bits(1);
+    }
+    let bits = value.to_bits();
+    f64::from_bits(if value > 0.0 { bits - 1 } else { bits + 1 })
+}
+
 /// Inclusive load interval in requests per second.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LoadRange {
@@ -125,7 +185,7 @@ pub struct ContractSet {
 }
 
 /// Validates contract invariants and cross references without normalizing bad input.
-pub fn validate_contracts(contracts: &ContractSet, tolerance: f64) -> Vec<Diagnostic> {
+pub fn validate_contracts(contracts: &ContractSet) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     let diag = |code: &str, path: String, message: String| Diagnostic {
         code: code.into(),
@@ -193,6 +253,7 @@ pub fn validate_contracts(contracts: &ContractSet, tolerance: f64) -> Vec<Diagno
                 ));
             }
             let mut mix_total = 0.0;
+            let mut mix_weights_valid = true;
             if profile.request_mix.len() > 256 {
                 out.push(diag(
                     "TCC037",
@@ -205,6 +266,7 @@ pub fn validate_contracts(contracts: &ContractSet, tolerance: f64) -> Vec<Diagno
                         || !weight.is_finite()
                         || !(0.0..=1.0).contains(weight)
                     {
+                        mix_weights_valid = false;
                         out.push(diag(
                             "TCC026",
                             format!("{path}.request_mix.{class}"),
@@ -215,11 +277,14 @@ pub fn validate_contracts(contracts: &ContractSet, tolerance: f64) -> Vec<Diagno
                         mix_total += *weight;
                     }
                 }
-                if !profile.request_mix.is_empty() && (mix_total - 1.0).abs() > 1e-9 {
+                if !profile.request_mix.is_empty()
+                    && mix_weights_valid
+                    && !has_normalized_probability_mass(profile.request_mix.values().copied())
+                {
                     out.push(diag(
                         "TCC027",
                         format!("{path}.request_mix"),
-                        format!("request mix weights sum to {mix_total}; expected 1"),
+                        format!("request mix weights sum to {mix_total}; expected 1 within adjacent-float rounding bounds"),
                     ));
                 }
             }
@@ -417,22 +482,30 @@ pub fn validate_contracts(contracts: &ContractSet, tolerance: f64) -> Vec<Diagno
         validate_provenance(&d.provenance, &format!("{p}.provenance"), &mut out, &diag);
         if !d.outcomes.is_empty() {
             let mut sum = 0.0;
+            let mut probabilities_valid = true;
             for (i, OutcomePoint(_ms, probability, _outcome)) in d.outcomes.iter().enumerate() {
                 if !probability.is_finite() || !(0.0..=1.0).contains(probability) {
+                    probabilities_valid = false;
                     out.push(diag(
                         "TCC014",
                         format!("dependencies.{id}.outcomes[{i}].probability"),
-                        "probability must be finite and non-negative".into(),
+                        "probability must be finite and in [0,1]".into(),
                     ));
                 } else {
                     sum += *probability;
                 }
             }
-            if (sum - 1.0).abs() > tolerance {
+            if probabilities_valid
+                && !has_normalized_probability_mass(
+                    d.outcomes
+                        .iter()
+                        .map(|OutcomePoint(_, probability, _)| *probability),
+                )
+            {
                 out.push(diag(
                     "TCC015",
                     format!("{p}.outcomes"),
-                    format!("probabilities sum to {sum}; expected 1 within {tolerance}"),
+                    format!("probabilities sum to {sum}; expected 1 within adjacent-float rounding bounds"),
                 ));
             }
         } else {
@@ -528,6 +601,30 @@ fn valid_range(r: &LoadRange) -> bool {
 mod tests {
     use super::*;
     #[test]
+    fn normalized_mass_uses_adjacent_float_bounds_without_epsilon_slack() {
+        assert!(has_normalized_probability_mass([0.1, 0.2, 0.7]));
+        assert!(has_normalized_probability_mass([0.0, 0.4, 0.6]));
+        assert!(!has_normalized_probability_mass([0.4]));
+        assert!(!has_normalized_probability_mass([0.4, 0.599_999_999_5]));
+        assert!(!has_normalized_probability_mass([f64::NAN, 1.0]));
+        assert!(!has_normalized_probability_mass([1.0, f64::from_bits(1)]));
+    }
+
+    #[test]
+    fn outcome_probability_rows_round_trip_without_mass_repair() {
+        let outcomes = vec![
+            OutcomePoint(1, 0.0, tailcheck_ir::Outcome::Success),
+            OutcomePoint(2, 0.25, tailcheck_ir::Outcome::RetryableError),
+            OutcomePoint(3, 0.75, tailcheck_ir::Outcome::TerminalError),
+        ];
+        let encoded = serde_json::to_string(&outcomes).unwrap();
+        let decoded: Vec<OutcomePoint> = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, outcomes);
+        let probabilities: Vec<_> = decoded.iter().map(|row| row.1).collect();
+        assert!(has_normalized_probability_mass(probabilities));
+    }
+
+    #[test]
     fn versioned_context_and_provenance_round_trip() {
         let load = LoadAssumptions {
             schema_version: 1,
@@ -615,10 +712,6 @@ mod tests {
             )]),
             endpoints: BTreeMap::new(),
         };
-        assert!(
-            validate_contracts(&c, 1e-9)
-                .iter()
-                .any(|d| d.code == "TCC015")
-        );
+        assert!(validate_contracts(&c).iter().any(|d| d.code == "TCC015"));
     }
 }
