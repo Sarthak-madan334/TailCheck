@@ -20,5 +20,5 @@ jobs:
       - run: cargo check --workspace --all-targets --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
-      - run: cargo doc --workspace --no-deps
+      - run: cargo doc --workspace --no-deps --locked
 
