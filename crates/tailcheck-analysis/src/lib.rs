@@ -32,6 +32,13 @@ pub struct ProbabilityBounds {
     pub lower: f64,
     pub upper: f64,
 }
+/// Event-level bounds that do not require a joint call distribution.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct EndpointBounds {
+    pub deadline_miss: ProbabilityBounds,
+    pub latency_miss: ProbabilityBounds,
+    pub unsuccessful: ProbabilityBounds,
+}
 #[derive(Clone, Debug, PartialEq)]
 pub enum AnalysisError {
     Empty,
@@ -362,6 +369,201 @@ pub fn evaluate_endpoint(
     };
     let bounds = pmf.deadline_miss(_endpoint.deadline_ms);
     Ok((pmf, bounds))
+}
+
+/// Bounds a root call, sequence, or parallel-all of direct calls without
+/// assuming dependence. More complex graphs are rejected rather than composed
+/// as if their child distributions were independent.
+pub fn evaluate_unrestricted_direct_calls(
+    endpoint_id: &EndpointId,
+    endpoint: &EndpointSlo,
+    graph: &ExecutionGraph,
+    contracts: &ContractSet,
+    limits: Limits,
+) -> Result<EndpointBounds, AnalysisError> {
+    let _scope =
+        ENDPOINT_WORK.with(|counter| WorkScope(counter.replace(Some((0, limits.max_work)))));
+    let root = graph
+        .roots
+        .get(endpoint_id)
+        .ok_or_else(|| AnalysisError::MissingReference(format!("endpoint {endpoint_id}")))?;
+    if limits.max_operations == 0 {
+        return Err(AnalysisError::WorkLimit);
+    }
+    charge_work(1)?;
+    let root_node = graph
+        .nodes
+        .get(root)
+        .ok_or_else(|| AnalysisError::MissingReference(root.to_string()))?;
+    let (calls, parallel) = match &root_node.operation {
+        Operation::Call { contract } => (vec![contract], true),
+        Operation::ParallelAll { children } => {
+            if children.is_empty() {
+                return Err(AnalysisError::Empty);
+            }
+            if children
+                .len()
+                .checked_add(1)
+                .is_none_or(|count| count > limits.max_operations)
+            {
+                return Err(AnalysisError::WorkLimit);
+            }
+            let mut calls = Vec::with_capacity(children.len());
+            for child in children {
+                let node = graph
+                    .nodes
+                    .get(child)
+                    .ok_or_else(|| AnalysisError::MissingReference(child.to_string()))?;
+                match &node.operation {
+                    Operation::Call { contract } => calls.push(contract),
+                    _ => {
+                        return Err(AnalysisError::Unsupported(
+                            "unrestricted bounds currently support only direct calls under a root parallel_all".into(),
+                        ));
+                    }
+                }
+            }
+            (calls, true)
+        }
+        Operation::Sequential { children } => {
+            if children.is_empty() {
+                return Err(AnalysisError::Empty);
+            }
+            if children
+                .len()
+                .checked_add(1)
+                .is_none_or(|count| count > limits.max_operations)
+            {
+                return Err(AnalysisError::WorkLimit);
+            }
+            let mut calls = Vec::with_capacity(children.len());
+            for child in children {
+                let node = graph
+                    .nodes
+                    .get(child)
+                    .ok_or_else(|| AnalysisError::MissingReference(child.to_string()))?;
+                match &node.operation {
+                    Operation::Call { contract } => calls.push(contract),
+                    _ => {
+                        return Err(AnalysisError::Unsupported(
+                            "unrestricted bounds currently support only direct calls under a root sequence or parallel_all".into(),
+                        ));
+                    }
+                }
+            }
+            (calls, false)
+        }
+        _ => {
+            return Err(AnalysisError::Unsupported(
+                "unrestricted bounds currently support a call or root sequence/parallel_all of direct calls".into(),
+            ));
+        }
+    };
+
+    let mut definite_deadline_events = Vec::with_capacity(calls.len());
+    let mut possible_deadline_events = Vec::with_capacity(calls.len());
+    let mut definite_latency_events = Vec::with_capacity(calls.len());
+    let mut possible_latency_events = Vec::with_capacity(calls.len());
+    let mut failure_events = Vec::with_capacity(calls.len());
+    let sequential_threshold = if parallel {
+        endpoint.deadline_ms
+    } else {
+        endpoint.deadline_ms / u64::try_from(calls.len()).map_err(|_| AnalysisError::WorkLimit)?
+    };
+    for (call_index, contract_id) in calls.into_iter().enumerate() {
+        let contract = contracts
+            .dependencies
+            .get(contract_id)
+            .ok_or_else(|| AnalysisError::MissingReference(contract_id.to_string()))?;
+        if contract.outcomes.len() > limits.max_support
+            || contract.outcomes.len() > limits.max_intermediate
+        {
+            return Err(AnalysisError::SupportLimit {
+                needed: contract.outcomes.len(),
+                limit: limits.max_support.min(limits.max_intermediate),
+            });
+        }
+        charge_work(contract.outcomes.len())?;
+        let pmf = Pmf::new(
+            contract
+                .outcomes
+                .iter()
+                .map(|outcome| Mass {
+                    duration_ms: outcome.0,
+                    probability: outcome.1,
+                    outcome: outcome.2,
+                })
+                .collect(),
+        )?;
+        let definite_deadline = pmf.deadline_miss(endpoint.deadline_ms);
+        let possible_deadline = if parallel {
+            definite_deadline
+        } else {
+            pmf.probability_for(|mass| {
+                mass.duration_ms > sequential_threshold || mass.outcome != Outcome::Success
+            })
+        };
+        let definite_latency = pmf.latency_miss(endpoint.deadline_ms);
+        let possible_latency = if parallel {
+            definite_latency
+        } else {
+            pmf.probability_for(|mass| mass.duration_ms > sequential_threshold)
+        };
+        definite_deadline_events.push(definite_deadline);
+        possible_deadline_events.push(possible_deadline);
+        definite_latency_events.push(if parallel || call_index == 0 {
+            definite_latency
+        } else {
+            ProbabilityBounds {
+                lower: 0.0,
+                upper: 0.0,
+            }
+        });
+        possible_latency_events.push(possible_latency);
+        failure_events.push(pmf.unsuccessful());
+    }
+    let deadline_lower = frechet_union_bounds(&definite_deadline_events)?.lower;
+    let deadline_upper = frechet_union_bounds(&possible_deadline_events)?.upper;
+    let latency_lower = frechet_union_bounds(&definite_latency_events)?.lower;
+    let latency_upper = frechet_union_bounds(&possible_latency_events)?.upper;
+    if deadline_lower > deadline_upper || latency_lower > latency_upper {
+        return Err(AnalysisError::InvalidProbability);
+    }
+    Ok(EndpointBounds {
+        deadline_miss: ProbabilityBounds {
+            lower: deadline_lower,
+            upper: deadline_upper,
+        },
+        latency_miss: ProbabilityBounds {
+            lower: latency_lower,
+            upper: latency_upper,
+        },
+        unsuccessful: frechet_union_bounds(&failure_events)?,
+    })
+}
+
+/// Computes conservative bounds for the union of events with bounded marginals.
+pub fn frechet_union_bounds(
+    events: &[ProbabilityBounds],
+) -> Result<ProbabilityBounds, AnalysisError> {
+    if events.is_empty() {
+        return Err(AnalysisError::Empty);
+    }
+    let mut lower: f64 = 0.0;
+    let mut upper: f64 = 0.0;
+    for event in events {
+        if !event.lower.is_finite()
+            || !event.upper.is_finite()
+            || event.lower < 0.0
+            || event.lower > event.upper
+            || event.upper > 1.0
+        {
+            return Err(AnalysisError::InvalidProbability);
+        }
+        lower = lower.max(event.lower);
+        upper = next_up(upper + event.upper).min(1.0);
+    }
+    Ok(ProbabilityBounds { lower, upper })
 }
 
 fn evaluate_node(
@@ -984,6 +1186,76 @@ mod tests {
         )
     }
 
+    fn evaluate_manual_unrestricted(
+        root: NodeId,
+        nodes: BTreeMap<NodeId, tailcheck_ir::Node>,
+        dependencies: BTreeMap<tailcheck_ir::DependencyId, tailcheck_contracts::DependencyContract>,
+        limits: Limits,
+    ) -> Result<EndpointBounds, AnalysisError> {
+        let endpoint = EndpointId::new("unrestricted_endpoint").unwrap();
+        let workload = tailcheck_ir::WorkloadId::new("unrestricted_workload").unwrap();
+        let graph = ExecutionGraph {
+            roots: BTreeMap::from([(endpoint.clone(), root)]),
+            nodes,
+            conditions: BTreeMap::new(),
+            edges: vec![],
+            dependency_uses: vec![],
+        };
+        let contracts = ContractSet {
+            workloads: BTreeMap::new(),
+            resource_groups: BTreeMap::new(),
+            dependencies,
+            endpoints: BTreeMap::new(),
+        };
+        evaluate_unrestricted_direct_calls(
+            &endpoint,
+            &EndpointSlo {
+                workload,
+                deadline_ms: 10,
+                max_miss_probability: 0.01,
+            },
+            &graph,
+            &contracts,
+            limits,
+        )
+    }
+
+    fn synthetic_contract(
+        id: &str,
+        outcomes: Vec<(u64, f64, Outcome)>,
+    ) -> tailcheck_contracts::DependencyContract {
+        use tailcheck_contracts::{DependencyContract, LoadRange, MeasurementMetadata, Provenance};
+        DependencyContract {
+            id: tailcheck_ir::DependencyId::new(id).unwrap(),
+            workload: tailcheck_ir::WorkloadId::new("unrestricted_workload").unwrap(),
+            load_rps: 1.0,
+            load_range: LoadRange {
+                min_rps: 1.0,
+                max_rps: 1.0,
+            },
+            load_assumptions: None,
+            resource_group: tailcheck_ir::ResourceGroupId::new("group").unwrap(),
+            provenance: Provenance::Synthetic {
+                source: "unit test".into(),
+            },
+            measurement: MeasurementMetadata {
+                window: "unit test".into(),
+                sample_count: 0,
+                observed_load: LoadRange {
+                    min_rps: 1.0,
+                    max_rps: 1.0,
+                },
+                expires_at: None,
+            },
+            outcomes: outcomes
+                .into_iter()
+                .map(|(duration, probability, outcome)| {
+                    tailcheck_contracts::OutcomePoint(duration, probability, outcome)
+                })
+                .collect(),
+        }
+    }
+
     // Small reference model: enumerate raw atoms and aggregate exact f64 fixture weights.
     // It deliberately does not call Pmf constructors, composition, mixing, or retry helpers.
     fn oracle_add(distribution: &mut ExactDistribution, key: (u64, Outcome), p: f64) {
@@ -1198,6 +1470,247 @@ mod tests {
             ),
             Err(AnalysisError::WorkLimit)
         );
+    }
+
+    #[test]
+    fn unrestricted_twenty_call_fanout_matches_frechet_example() {
+        use tailcheck_ir::{Node, Operation};
+        let mut nodes = BTreeMap::new();
+        let mut dependencies = BTreeMap::new();
+        let mut children = Vec::new();
+        for index in 0..20 {
+            let suffix = format!("{index}");
+            let node_id = NodeId::new(format!("call_{suffix}")).unwrap();
+            let contract_id = tailcheck_ir::DependencyId::new(format!("dep_{suffix}")).unwrap();
+            nodes.insert(
+                node_id.clone(),
+                Node {
+                    id: node_id.clone(),
+                    source: None,
+                    operation: Operation::Call {
+                        contract: contract_id.clone(),
+                    },
+                },
+            );
+            dependencies.insert(
+                contract_id.clone(),
+                synthetic_contract(
+                    contract_id.as_str(),
+                    vec![(1, 0.995, Outcome::Success), (11, 0.005, Outcome::Success)],
+                ),
+            );
+            children.push(node_id);
+        }
+        let root = NodeId::new("fanout").unwrap();
+        nodes.insert(
+            root.clone(),
+            Node {
+                id: root.clone(),
+                source: None,
+                operation: Operation::ParallelAll { children },
+            },
+        );
+
+        let bounds =
+            evaluate_manual_unrestricted(root, nodes, dependencies, Limits::default()).unwrap();
+        assert!(bounds.deadline_miss.lower <= 0.005);
+        assert!(bounds.deadline_miss.upper >= 0.10);
+        assert!((bounds.deadline_miss.lower - 0.005).abs() < 1e-12);
+        assert!((bounds.deadline_miss.upper - 0.10).abs() < 1e-12);
+    }
+
+    #[test]
+    fn unrestricted_sequential_headline_is_definitely_over_budget() {
+        use tailcheck_ir::{Node, Operation};
+        let product = synthetic_contract(
+            "product",
+            vec![(4, 0.995, Outcome::Success), (11, 0.005, Outcome::Success)],
+        );
+        let risk = synthetic_contract(
+            "risk",
+            vec![(3, 0.98, Outcome::Success), (11, 0.02, Outcome::Success)],
+        );
+        let product_call = NodeId::new("product_call").unwrap();
+        let risk_call = NodeId::new("risk_call").unwrap();
+        let root = NodeId::new("checkout").unwrap();
+        let bounds = evaluate_manual_unrestricted(
+            root.clone(),
+            BTreeMap::from([
+                (
+                    root.clone(),
+                    Node {
+                        id: root,
+                        source: None,
+                        operation: Operation::Sequential {
+                            children: vec![product_call.clone(), risk_call.clone()],
+                        },
+                    },
+                ),
+                (
+                    product_call.clone(),
+                    Node {
+                        id: product_call,
+                        source: None,
+                        operation: Operation::Call {
+                            contract: product.id.clone(),
+                        },
+                    },
+                ),
+                (
+                    risk_call.clone(),
+                    Node {
+                        id: risk_call,
+                        source: None,
+                        operation: Operation::Call {
+                            contract: risk.id.clone(),
+                        },
+                    },
+                ),
+            ]),
+            BTreeMap::from([(product.id.clone(), product), (risk.id.clone(), risk)]),
+            Limits::default(),
+        )
+        .unwrap();
+        assert!(bounds.deadline_miss.lower > 0.01);
+        assert!(bounds.deadline_miss.lower <= 0.02);
+        assert!(bounds.deadline_miss.upper >= 0.025);
+        assert!((bounds.deadline_miss.upper - 0.025).abs() < 1e-12);
+    }
+
+    #[test]
+    fn unrestricted_sequence_does_not_count_skipped_slow_call_as_latency_lower_bound() {
+        use tailcheck_ir::{Node, Operation};
+        let first = synthetic_contract("first", vec![(1, 1.0, Outcome::TerminalError)]);
+        let second = synthetic_contract("second", vec![(11, 1.0, Outcome::Success)]);
+        let first_call = NodeId::new("first_call").unwrap();
+        let second_call = NodeId::new("second_call").unwrap();
+        let root = NodeId::new("sequence_with_early_error").unwrap();
+        let bounds = evaluate_manual_unrestricted(
+            root.clone(),
+            BTreeMap::from([
+                (
+                    root.clone(),
+                    Node {
+                        id: root,
+                        source: None,
+                        operation: Operation::Sequential {
+                            children: vec![first_call.clone(), second_call.clone()],
+                        },
+                    },
+                ),
+                (
+                    first_call.clone(),
+                    Node {
+                        id: first_call,
+                        source: None,
+                        operation: Operation::Call {
+                            contract: first.id.clone(),
+                        },
+                    },
+                ),
+                (
+                    second_call.clone(),
+                    Node {
+                        id: second_call,
+                        source: None,
+                        operation: Operation::Call {
+                            contract: second.id.clone(),
+                        },
+                    },
+                ),
+            ]),
+            BTreeMap::from([(first.id.clone(), first), (second.id.clone(), second)]),
+            Limits::default(),
+        )
+        .unwrap();
+        assert!(bounds.deadline_miss.lower > 0.999_999_999);
+        assert_eq!(bounds.deadline_miss.upper, 1.0);
+        assert!(bounds.unsuccessful.lower > 0.999_999_999);
+        assert_eq!(bounds.unsuccessful.upper, 1.0);
+        assert_eq!(bounds.latency_miss.lower, 0.0);
+        assert_eq!(bounds.latency_miss.upper, 1.0);
+    }
+
+    #[test]
+    fn unrestricted_nested_sum_is_explicitly_unsupported() {
+        use tailcheck_ir::{Node, Operation};
+        let root = NodeId::new("sequence").unwrap();
+        let nested = NodeId::new("nested_sequence").unwrap();
+        let call = NodeId::new("call").unwrap();
+        let contract = synthetic_contract(
+            "dep",
+            vec![(1, 0.995, Outcome::Success), (11, 0.005, Outcome::Success)],
+        );
+        let result = evaluate_manual_unrestricted(
+            root.clone(),
+            BTreeMap::from([
+                (
+                    root.clone(),
+                    Node {
+                        id: root,
+                        source: None,
+                        operation: Operation::Sequential {
+                            children: vec![nested.clone()],
+                        },
+                    },
+                ),
+                (
+                    nested.clone(),
+                    Node {
+                        id: nested,
+                        source: None,
+                        operation: Operation::Sequential {
+                            children: vec![call.clone()],
+                        },
+                    },
+                ),
+                (
+                    call.clone(),
+                    Node {
+                        id: call,
+                        source: None,
+                        operation: Operation::Call {
+                            contract: contract.id.clone(),
+                        },
+                    },
+                ),
+            ]),
+            BTreeMap::from([(contract.id.clone(), contract)]),
+            Limits::default(),
+        );
+        assert!(matches!(result, Err(AnalysisError::Unsupported(_))));
+    }
+
+    #[test]
+    fn frechet_union_bounds_contain_exhaustive_small_joint_distributions() {
+        // Enumerate every non-empty support over three Bernoulli event bits,
+        // assigning equal mass to each supported atom.
+        for support in 1u16..(1u16 << 8) {
+            let atom_count = support.count_ones() as f64;
+            let mut marginals = [0u32; 3];
+            let mut union_count = 0u32;
+            for atom in 0u8..8 {
+                if support & (1u16 << atom) == 0 {
+                    continue;
+                }
+                for (event, count) in marginals.iter_mut().enumerate() {
+                    if atom & (1 << event) != 0 {
+                        *count += 1;
+                    }
+                }
+                if atom != 0 {
+                    union_count += 1;
+                }
+            }
+            let events = marginals.map(|count| {
+                let p = f64::from(count) / atom_count;
+                ProbabilityBounds { lower: p, upper: p }
+            });
+            let bounds = frechet_union_bounds(&events).unwrap();
+            let actual_union = f64::from(union_count) / atom_count;
+            assert!(bounds.lower <= actual_union, "support mask {support}");
+            assert!(actual_union <= bounds.upper, "support mask {support}");
+        }
     }
 
     #[test]
