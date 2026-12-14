@@ -5,8 +5,8 @@ The repository is a Cargo workspace, with dependency flow from the CLI and DSL i
 | Crate | Current responsibility |
 |---|---|
 | `tailcheck-ir` | Typed identifiers, source span, operation nodes, edges, graph checks |
-| `tailcheck-contracts` | Workload, load-scoped dependency distributions, evidence metadata, endpoint SLO inputs |
-| `tailcheck-analysis` | Independent PMF composition and current unrestricted direct-call sequence/parallel event bounds |
+| `tailcheck-contracts` | Workload, load-scoped dependency distributions, evidence metadata, slowdown-state contracts, endpoint SLO inputs |
+| `tailcheck-analysis` | Independent PMF composition, resource-group direct parallel bounds, and capped unrestricted direct-call LP/event bounds |
 | `tailcheck-dsl` | Strict TOML parsing, semantic checks, load estimate, IR lowering |
 | `tailcheck-cli` | `init`, `validate`, and `analyze` commands, text/JSON output and exit codes |
 
@@ -17,7 +17,7 @@ The M1 report records the original milestone checks. Current analyzer verificati
 
 ## Crate responsibilities
 
-`tailcheck-ir` defines IDs, operations, source spans, edges, and graph checks. `tailcheck-contracts` defines workloads, evidence, dependency distributions, and endpoint budgets. `tailcheck-analysis` composes independent PMFs and implements bounded unrestricted direct-call sequence/parallel events. `tailcheck-dsl` parses strict TOML and lowers it into those domain types. `tailcheck-cli` connects commands to files and formats diagnostics. Dependencies should flow from CLI and parser toward the domain crates.
+`tailcheck-ir` defines IDs, operations, source spans, edges, and graph checks. `tailcheck-contracts` defines workloads, evidence, dependency distributions, slowdown-state contracts and endpoint budgets. `tailcheck-analysis` composes independent PMFs, models conditional shared slowdown within direct-call parallel groups, and solves capped unrestricted direct-call LPs with conservative event fallbacks. `tailcheck-dsl` parses strict TOML and lowers it into those domain types. `tailcheck-cli` connects commands to files and formats diagnostics. Dependencies should flow from CLI and parser toward the domain crates.
 
 ## Where work belongs
 

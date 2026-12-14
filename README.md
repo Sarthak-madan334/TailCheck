@@ -2,9 +2,9 @@
 
 **Catch modeled latency regressions before they reach production.**
 
-TailCheck is a local Rust tool for validating load-scoped performance contracts and analyzing supported operation graphs. It provides conditional SLO verdicts for explicitly independent execution and an unrestricted-dependence bound for a root parallel-all made only of direct calls.
+TailCheck is a local Rust tool for validating load-scoped performance contracts and analyzing supported operation graphs. It provides conditional SLO verdicts for explicitly independent execution, a shared resource-group slowdown model for direct-call fan-out, and unrestricted bounds for direct-call sequences and fan-out.
 
-**Status:** M1 validation and M2 finite outcome composition are implemented. M3 is in progress: a root direct-call sequence or parallel fan-out can use conservative event-level Fréchet/union bounds; nested unrestricted analysis and resource-group slowdown modeling are not implemented. Results are conditional on the supplied contract evidence and declared analysis tier.
+**Status:** M1 validation and M2 finite outcome composition are implemented. M3 supports capped finite joint-LP bounds for small direct-call graphs, conservative Fréchet fallbacks for larger graphs, and a resource-group slowdown tier for direct-call `parallel_all` graphs. Nested unrestricted analysis remains unsupported. Results are conditional on the supplied contract evidence and declared analysis tier.
 
 ## Why
 
@@ -21,7 +21,7 @@ The example in [demo](doc/DEMO.md) illustrates a proposed conditional risk calcu
 - Git diff, blast radius, JSON and CI exit codes.
 - Later: restricted Python/replay (M5), telemetry/queue estimates (M6), repair evaluation (M7).
 
-The CLI implements `init`, `validate`, and `analyze`. Select `--dependence-tier independent` only when independence is justified; use `--dependence-tier unrestricted` for a root sequence or `parallel_all` of direct calls. The legacy `--assume-independent` flag remains supported. Unsupported dependence shapes return an explicit diagnostic. Git diff remains planned.
+The CLI implements `init`, `validate`, and `analyze`. Select `--dependence-tier independent` only when independence is justified; use `--dependence-tier resource-group` for a root `parallel_all` whose dependencies declare shared slowdown states and conditional outcomes; use `--dependence-tier unrestricted` for a root sequence or `parallel_all` of direct calls. Small finite joint supports use a capped LP with checked dual bounds; larger supports use conservative Fréchet/union bounds. The legacy `--assume-independent` flag remains supported. Unsupported dependence shapes return an explicit diagnostic. Git diff remains planned.
 
 ## Architecture
 

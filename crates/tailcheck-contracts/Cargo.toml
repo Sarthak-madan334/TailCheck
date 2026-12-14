@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 serde.workspace = true
 tailcheck-ir = { path = "../tailcheck-ir" }
+microlp.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

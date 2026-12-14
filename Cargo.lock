@@ -690,6 +690,7 @@ dependencies = [
 name = "tailcheck-contracts"
 version = "0.1.0"
 dependencies = [
+ "microlp",
  "serde",
  "serde_json",
  "tailcheck-ir",

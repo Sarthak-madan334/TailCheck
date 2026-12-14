@@ -35,7 +35,11 @@ Verdicts are conditional on the supplied dependency distributions applying throu
 
 ### Current M3 dependence option
 
-`tailcheck analyze --config FILE --dependence-tier unrestricted` supports a root `call`, or a root `sequential`/`parallel_all` whose children are direct calls. It returns conservative event-level Fréchet/union bounds and sets `evidence_tier` to `unrestricted`. Other shapes return `UNSUPPORTED`; they are never passed through independent convolution. `--dependence-tier independent` is equivalent to the legacy `--assume-independent` option. The two flags conflict.
+`tailcheck analyze --config FILE --dependence-tier unrestricted` supports a root `call`, or a root `sequential`/`parallel_all` whose children are direct calls. Finite joint supports within internal state/work caps use a dual-certified joint LP; larger supports use conservative event-level Fréchet/union bounds. Other shapes return `UNSUPPORTED`; they are never passed through independent convolution.
+
+`tailcheck analyze --config FILE --dependence-tier resource-group` supports a root `parallel_all` of direct calls with slowdown models on every referenced dependency. Resource groups require `states = [{ id, probability_min, probability_max }, ...]` under `[resource_groups.ID]` and `conditional_outcomes = { STATE = [[duration_ms, probability, outcome], ...] }` under every member dependency. The conditional distributions must admit a common state-probability mixture matching the declared marginal. Calls are independent conditional on the shared state; dependence across groups remains unrestricted. Unsupported graph shapes and missing models return `UNSUPPORTED`.
+
+`--dependence-tier independent` is equivalent to the legacy `--assume-independent` option. The two flags conflict. Every result reports its selected `evidence_tier` and assumptions.
 
 ## M2 review fixes
 

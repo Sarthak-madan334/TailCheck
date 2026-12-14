@@ -54,3 +54,19 @@ For each future decision, record the problem, options considered, selected optio
 **Evidence:** An independent exhaustive test enumerates all non-empty uniform supports for three Bernoulli event bits; the 20-call fixture yields bounds containing `[0.005, 0.10]`. The headline sequential fixture remains unsupported in unrestricted mode.
 
 **Consequences:** This analytical subset is sound and dependency-free, but M3 remains incomplete. Future joint optimization needs validated primal/dual certificates or an equally justified conservative method and strict size caps before it can issue narrow verdicts.
+
+## Decision: Certify finite joint LP bounds with checked duals
+
+**Problem:** An optimal-looking solver value or feasible primal assignment does not prove a one-sided probability bound.
+
+**Decision:** Use the pure-Rust `microlp` solver only to obtain candidate dual solutions for each finite joint LP objective. Recompute every dual constraint and objective in TailCheck, widen for floating-point residuals and input probability intervals, and reject any result without an optimal solver status and independently valid dual. Cap joint-state count and aggregate model work; use analytic Fréchet bounds for larger direct-call graphs.
+
+**Consequences:** Small finite direct-call graphs can receive tighter dependent-sum bounds; the bounded fallback may be wider. No solver result alone can produce a certified verdict.
+
+## Decision: Make shared slowdown assumptions part of the resource contract
+
+**Problem:** A resource-group label alone does not describe a shared latent slowdown or justify conditional independence.
+
+**Decision:** Require explicit slowdown-state probability ranges, per-state conditional outcome PMFs, and `conditional_independence = true`. Validate the conditional mixture against the declared marginal, model conditional call-event unions within each group, and keep cross-group dependence unrestricted. Limit this tier to direct root parallel fan-out until broader operation semantics are available.
+
+**Consequences:** Invalid or incomplete slowdown models are rejected. Unsupported shapes return an explicit inconclusive/unsupported result instead of inferring a joint law.

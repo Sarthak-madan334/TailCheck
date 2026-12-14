@@ -25,3 +25,14 @@ fn invalid_examples_are_rejected_with_diagnostics() {
         );
     }
 }
+
+#[test]
+fn slowdown_model_rejects_a_conditional_marginal_mismatch() {
+    let input = include_str!("../../../examples/invalid/resource_group_marginal_mismatch.toml");
+    let diagnostics = tailcheck_dsl::parse_str(input).unwrap_err();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "TCC047")
+    );
+}

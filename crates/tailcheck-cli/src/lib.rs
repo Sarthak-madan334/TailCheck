@@ -8,7 +8,8 @@ use std::{
     path::PathBuf,
 };
 use tailcheck_analysis::{
-    Dependence, EndpointBounds, Limits, evaluate_endpoint, evaluate_unrestricted_direct_calls,
+    Dependence, EndpointBounds, Limits, evaluate_endpoint, evaluate_resource_group_parallel_calls,
+    evaluate_unrestricted_direct_calls,
 };
 use tailcheck_contracts::{DependencyContract, Provenance};
 use tailcheck_dsl::{ValidatedProject, parse_str};
@@ -34,6 +35,7 @@ pub enum Format {
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum DependenceTier {
     Independent,
+    ResourceGroup,
     Unrestricted,
 }
 #[derive(Debug, Subcommand)]
@@ -291,6 +293,9 @@ fn analyze(
             Some(DependenceTier::Independent) => assumptions.push(
                 "independent dependency outcomes, repeated executions, and stochastic choices are assumed".to_string(),
             ),
+            Some(DependenceTier::ResourceGroup) => assumptions.push(
+                "shared slowdown states and within-group conditional independence are modeled; dependence across resource groups remains unrestricted".to_string(),
+            ),
             Some(DependenceTier::Unrestricted) => assumptions.push(
                 "call dependence is unrestricted; direct sequence/parallel calls use event-level Frechet bounds".to_string(),
             ),
@@ -337,6 +342,21 @@ fn analyze(
                     bounds.latency_miss,
                     bounds.unsuccessful,
                     "unrestricted",
+                )
+            }),
+            Some(DependenceTier::ResourceGroup) => evaluate_resource_group_parallel_calls(
+                id,
+                slo,
+                &project.graph,
+                &project.contracts,
+                limits,
+            )
+            .map(|bounds: EndpointBounds| {
+                (
+                    bounds.deadline_miss,
+                    bounds.latency_miss,
+                    bounds.unsuccessful,
+                    "resource_group",
                 )
             }),
             None => Err(tailcheck_analysis::AnalysisError::MissingIndependenceAssertion),
@@ -403,6 +423,7 @@ fn analyze(
                     verdict,
                     evidence_tier: match selected_tier {
                         Some(DependenceTier::Independent) => "independent",
+                        Some(DependenceTier::ResourceGroup) => "resource_group",
                         Some(DependenceTier::Unrestricted) => "unrestricted",
                         None => "unspecified",
                     },
@@ -774,6 +795,40 @@ mod tests {
                 .iter()
                 .any(|item| item.as_str().unwrap().contains("Frechet bounds"))
         );
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn resource_group_tier_reports_shared_slowdown_ranges() {
+        let path = std::env::temp_dir().join(format!(
+            "tailcheck-resource-group-{}.toml",
+            std::process::id()
+        ));
+        let fixture = include_str!("../../../examples/valid/shared_resource_groups.toml");
+        fs::write(&path, fixture).unwrap();
+        let mut output = Vec::new();
+        let code = execute(
+            Args {
+                format: Format::Json,
+                command: Command::Analyze {
+                    config: path.clone(),
+                    assume_independent: false,
+                    dependence_tier: Some(DependenceTier::ResourceGroup),
+                    max_support: 100_000,
+                    max_intermediate: 100_000,
+                    max_operations: 100_000,
+                    max_work: 1_000_000,
+                },
+            },
+            &mut output,
+        );
+        assert_eq!(code, 1);
+        let value: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        let endpoint = &value["endpoints"][0];
+        assert_eq!(endpoint["evidence_tier"], "resource_group");
+        assert_eq!(endpoint["verdict"], "FAIL");
+        assert!(endpoint["lower"].as_f64().unwrap() <= 0.02);
+        assert!(endpoint["upper"].as_f64().unwrap() >= 0.05);
         let _ = fs::remove_file(path);
     }
 
