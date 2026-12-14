@@ -120,7 +120,7 @@ pub enum CancelPolicy {
     Continue,
 }
 
-/// Weighted arm reference. The weight is a probability in [0,1].
+/// Weighted arm reference. The weight is a probability in `[0, 1]`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WeightedNode {
     pub probability: f64,
