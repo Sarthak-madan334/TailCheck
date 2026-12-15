@@ -17,6 +17,7 @@ use tailcheck_ir::{Diagnostic, ExecutionGraph, Operation};
 
 mod diff;
 mod git;
+mod probe;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -68,6 +69,21 @@ pub enum Command {
         max_operations: usize,
         #[arg(long, default_value_t = 1_000_000)]
         max_work: usize,
+    },
+    /// Quickly measure a running HTTP endpoint without creating a TOML model.
+    Probe {
+        #[arg(long)]
+        url: String,
+        #[arg(long, default_value_t = 1_000)]
+        deadline_ms: u64,
+        #[arg(long, default_value_t = 0.01)]
+        miss_budget: f64,
+        #[arg(long, default_value_t = 500)]
+        requests: usize,
+        #[arg(long, default_value_t = 10)]
+        concurrency: usize,
+        #[arg(long, default_value_t = 5_000)]
+        timeout_ms: u64,
     },
     /// Compare two immutable Git revisions without modifying the worktree.
     Diff {
@@ -127,6 +143,25 @@ pub fn execute(args: Args, out: &mut impl Write) -> u8 {
                 max_operations,
                 max_work,
                 max_joint_states: Limits::default().max_joint_states,
+            },
+            args.format,
+            out,
+        ),
+        Command::Probe {
+            url,
+            deadline_ms,
+            miss_budget,
+            requests,
+            concurrency,
+            timeout_ms,
+        } => probe::run(
+            probe::Options {
+                url: &url,
+                deadline_ms,
+                miss_budget,
+                requests,
+                concurrency,
+                timeout_ms,
             },
             args.format,
             out,
