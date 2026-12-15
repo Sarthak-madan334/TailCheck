@@ -39,4 +39,60 @@ jobs:
       - run: cargo doc --workspace --no-deps --locked
       - if: matrix.os == 'ubuntu-latest'
         run: cargo build --workspace --release --locked
+  release-package-smoke:
+    name: Release package smoke (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable installer action
+      - run: cargo build --locked --release -p tailcheck-cli
+      - name: Package, verify checksum, and run extracted Unix binary
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/tailcheck-release-smoke"
+          verify="$RUNNER_TEMP/tailcheck-release-verify"
+          mkdir -p "$stage" "$verify"
+          cp target/release/tailcheck README.md LICENSE "$stage/"
+          os="$(printf '%s' "$RUNNER_OS" | tr '[:upper:]' '[:lower:]')"
+          arch="$(printf '%s' "$RUNNER_ARCH" | tr '[:upper:]' '[:lower:]')"
+          asset="tailcheck-smoke-${os}-${arch}.tar.gz"
+          tar -czf "$asset" -C "$stage" .
+          shasum -a 256 "$asset" > "$asset.sha256"
+          shasum -a 256 -c "$asset.sha256"
+          tar -xzf "$asset" -C "$verify"
+          test -x "$verify/tailcheck"
+          test -f "$verify/README.md" && test -f "$verify/LICENSE"
+          "$verify/tailcheck" --version
+          "$verify/tailcheck" analyze --config examples/valid/single_dependency.toml --format json --dependence-tier unrestricted > "$RUNNER_TEMP/tailcheck-smoke.json"
+          grep -q '"analysis_performed":true' "$RUNNER_TEMP/tailcheck-smoke.json"
+      - name: Package, verify checksum, and run extracted Windows binary
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $stage = Join-Path $env:RUNNER_TEMP "tailcheck-release-smoke"
+          $verify = Join-Path $env:RUNNER_TEMP "tailcheck-release-verify"
+          New-Item -ItemType Directory -Force -Path $stage, $verify | Out-Null
+          Copy-Item "target/release/tailcheck.exe", "README.md", "LICENSE" $stage
+          $asset = "tailcheck-smoke-windows-$($env:RUNNER_ARCH.ToLowerInvariant()).zip"
+          Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $asset -Force
+          $hash = (Get-FileHash -Algorithm SHA256 $asset).Hash.ToLowerInvariant()
+          "$hash  $asset" | Set-Content -NoNewline -Encoding ascii "$asset.sha256"
+          $listedHash = ((Get-Content "$asset.sha256") -split '\s+')[0]
+          if ((Get-FileHash -Algorithm SHA256 $asset).Hash.ToLowerInvariant() -ne $listedHash) { throw "Checksum mismatch" }
+          Expand-Archive -Path $asset -DestinationPath $verify -Force
+          $binary = Join-Path $verify "tailcheck.exe"
+          if (!(Test-Path $binary) -or !(Test-Path (Join-Path $verify "README.md")) -or !(Test-Path (Join-Path $verify "LICENSE"))) { throw "Archive is missing a required file" }
+          & $binary --version
+          & $binary analyze --config examples/valid/single_dependency.toml --format json --dependence-tier unrestricted | Set-Content -Encoding utf8 (Join-Path $env:RUNNER_TEMP "tailcheck-smoke.json")
+          if ($LASTEXITCODE -ne 0) { throw "Extracted binary smoke analysis failed with exit code $LASTEXITCODE" }
+          if (!(Select-String -Path (Join-Path $env:RUNNER_TEMP "tailcheck-smoke.json") -Pattern '"analysis_performed":true')) { throw "Smoke analysis did not produce an analysis result" }
 
