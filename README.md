@@ -44,7 +44,7 @@ flowchart LR
 
 Rust/Cargo, serde/TOML, discrete PMFs, and the pure-Rust `microlp` solver underpin the current implementation. M1-M4 are the initial release target; independent validation starts in M1-M3 and continues through M4. See [roadmap](doc/ROADMAP.md) and [doc/INDEX.md](doc/INDEX.md).
 
-Results depend on supported behavior, valid distributions, matched load and dependence assumptions. Replay does not prove a percentile breach; M/G/1 mean wait is not p99. See [limitations](doc/LIMITATIONS.md). Related-work leads require primary-source verification; no first-of-kind claim is made. See [prior art](doc/PRIOR_ART.md) and [contributing](doc/CONTRIBUTING.md).
+
 
 ## Current implementation status
 
