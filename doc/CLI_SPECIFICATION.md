@@ -4,6 +4,7 @@
 
 - `tailcheck init [--path FILE] [--force]`: create a starter TOML file; existing files are preserved unless `--force` is specified.
 - `tailcheck validate [--config FILE]`: parse schema v1, validate contracts and operation graph, estimate offered dependency loads, and emit text by default or JSON with global `--format json`.
+- `tailcheck probe --url URL [--deadline-ms MS] [--miss-budget RATE] [--requests N] [--concurrency N]`: quickly measure a running HTTP endpoint without a config file. It reports p50/p95, errors, observed deadline misses, and a 95% Wilson interval. Defaults are a 1000 ms deadline, 1% miss budget, 500 requests, and concurrency 10; `curl` must be installed. Concurrency is capped at 16. Exit codes are 0 when the interval is within budget, 1 when it is over budget, 2 when it overlaps the budget, and 3 for invalid options or missing `curl`. Results are screening evidence only, not production SLO evidence, a sustained-load test, or a substitute for dependency modeling. Repeated GET requests must be safe for the selected endpoint.
 
 Exit codes: 0 valid/success; 3 input, validation, or I/O failure; 4 unsupported schema operation. Output sets `analysis_performed=false`; successful text explicitly says validation is not SLO compliance evidence. No SLO pass/fail exit codes exist in M1.
 
@@ -34,6 +35,8 @@ Treat JSON keys, diagnostic codes, and exit values as interfaces. Add fields com
 The pull-request diagnostic workflow runs on `pull_request` with `contents: read`, pinned actions, no secrets and no write API calls. It passes commit IDs as environment variables and uses Git argument arrays in the CLI. Unsupported/ambiguous comparisons must remain inconclusive; the workflow output is diagnostic evidence, not a merge gate for configurations whose assumptions changed.
 
 PASS requires the outward-rounded upper miss bound to be at most the budget. FAIL requires the lower bound to exceed it. Otherwise the result is INCONCLUSIVE. Input errors are INVALID, unsupported semantics are UNSUPPORTED. Exit codes: 0 successful init/validate or all analyzed endpoints PASS; 1 FAIL; 2 INCONCLUSIVE; 3 invalid input or I/O; 4 unsupported behavior. Aggregate precedence is `3 > 1 > 4 > 2 > 0`.
+
+The separate `probe` command uses an approximate Wilson score interval for the observed HTTP miss fraction. Its `WITHIN_BUDGET_IN_THIS_PROBE` and `OVER_BUDGET_IN_THIS_PROBE` labels are intentionally distinct from model-based `PASS` and `FAIL` results. Samples are concurrent bursts, not a configured sustained request rate; temporal correlation, workload mix, authentication, and dependency attribution are not inferred.
 
 The numerical model encloses each parsed interior probability in its adjacent floating-point values, preserves exact zero and one, and rounds composition interval arithmetic outward. A valid distribution must admit total mass one within those input enclosures; malformed mass is rejected without normalization.
 
