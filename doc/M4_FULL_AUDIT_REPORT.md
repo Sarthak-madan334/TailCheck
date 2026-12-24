@@ -3,6 +3,27 @@
 Audit date: 2026-12-14
 Review branch: `audit/m4-pre-release-fixes`, based on `origin/main` at `c491769` (merged M4 PR #25).
 
+## M2 release verification follow-up (2026-12-15)
+
+Verification revision: `0fff60d1b88dd4ed352d0044daf8c695ddff8a74` (parent of the report-only verification commit on `audit/m2-release-verification`). Commands ran in WSL2 Ubuntu, host `x86_64-unknown-linux-gnu`, with `rustc 1.100.1 (20ddd0171 2026-11-25)`, Cargo 1.100.1. The configured CI separately declares MSRV 1.85.0 and stable quality jobs on Ubuntu, Windows, and macOS; hosted results for this revision are pending.
+
+| Verification | Result |
+|---|---|
+| `cargo fmt --all -- --check` | PASS |
+| `cargo check --workspace --all-targets --locked` | PASS |
+| `cargo test --workspace --locked` | PASS; unit, integration, and doc tests passed |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS |
+| `cargo test --workspace --doc --locked` | PASS |
+| `cargo doc --workspace --no-deps --locked` | PASS |
+| `cargo build --workspace --release --locked` | PASS |
+| CLI valid fixture: unrestricted analysis of `single_dependency.toml` | PASS verdict, exit 0, JSON valid=true and analysis_performed=true |
+| CLI invalid fixture: `invalid_probability.toml` | INVALID diagnostic `TCC014`; command exit 0 (validation diagnostics are represented in JSON, not an analysis failure exit code) |
+| PASS/FAIL/INCONCLUSIVE/UNSUPPORTED/INVALID CLI fixture matrix | PARTIAL: PASS, INCONCLUSIVE, and INVALID covered by existing CLI tests/fixtures; FAIL by existing test; no dedicated CLI UNSUPPORTED JSON/exit-code fixture found in this verification |
+| Advisory DB scan and targeted adversarial resource suite | NOT RUN in this follow-up; prior report records the advisory scan, and existing tests cover configured limits/depth guards, but this run did not independently rerun those checks |
+| Native Windows/macOS validation | NOT RUN locally; CI matrix configured, hosted checks pending |
+
+This evidence confirms the configured Linux workspace checks at the listed revision. It does not close the release blockers below or certify cross-platform readiness. The report-only commit follows the tested revision, so rerun the suite if implementation files change.
+
 > This is the M1–M4 audit snapshot before the release-readiness follow-up. Packaging and license decisions were subsequently addressed in [V0.1.0_RELEASE_READINESS.md](V0.1.0_RELEASE_READINESS.md); consult the current [release checklist](RELEASE_CHECKLIST.md) for the live disposition.
 
 ## Executive summary
