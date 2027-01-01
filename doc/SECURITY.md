@@ -36,7 +36,7 @@ TailCheck uses `cargo-audit` and the RustSec Advisory Database to check the exac
 To run the same check locally, install the tool and audit the workspace from its root:
 
 ```sh
-cargo install cargo-audit --locked
+cargo install cargo-audit --version 0.22.1 --locked
 cargo audit
 ```
 
