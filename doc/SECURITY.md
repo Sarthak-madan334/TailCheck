@@ -28,3 +28,18 @@ Review dependencies, licenses, action versions, and permissions. Pin third-party
 ## M2 implemented controls
 
 The CLI uses a bounded configuration read before parsing. The TOML frontend rejects numeric literals that round to a zero/one boundary while representing a different real value. Endpoint composition charges a cumulative work budget, and retry states are merged to reduce memory growth. Library PMFs cannot be deserialized into unchecked private probability bounds.
+
+# Dependency advisory checks
+
+TailCheck uses `cargo-audit` and the RustSec Advisory Database to check the exact dependency versions recorded in the tracked `Cargo.lock`. CI runs `cargo audit` on the Rust 1.85 toolchain for pushes and pull requests. `cargo audit` reads the lockfile directly and does not update dependency versions.
+
+To run the same check locally, install the tool and audit the workspace from its root:
+
+```sh
+cargo install cargo-audit --locked
+cargo audit
+```
+
+When an advisory is reported, use the affected crate and inverse dependency tree in the output to identify which direct dependency brings it in. Update the direct dependency constraint when needed, run `cargo update -p <crate>` to resolve a fixed version, inspect the `Cargo.lock` diff, and rerun the audit and workspace checks. If no fixed version exists, assess whether the affected code path is reachable and document a mitigation and follow-up issue.
+
+Do not ignore advisories by default. Any temporary ignore must name the advisory in `.cargo/audit.toml`, explain why the affected dependency is not exploitable in TailCheck, identify an owner, and set a review date within 90 days. Remove the ignore when the dependency is fixed or the review determines it is no longer justified. This repository currently has no advisory ignore entries.
